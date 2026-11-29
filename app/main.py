@@ -853,7 +853,8 @@ async def player_heartbeat(req: Request):
     now = time.time()
     _record_play(state, d, now)
     # scroll: where the page (or each cell of a multi view) is scrolled now, reported while it is being set
-    for k in ('current_id', 'current_name', 'frozen', 'remaining', 'duration', 'scroll'):
+    # screen: what the player could do when the screen went on or off ({state, picture, cec, tv, at})
+    for k in ('current_id', 'current_name', 'frozen', 'remaining', 'duration', 'scroll', 'screen'):
         if k in d:
             state[k] = d[k]
     state['updated'] = now
@@ -865,6 +866,7 @@ async def player_heartbeat(req: Request):
 def player_status(u=Depends(auth)):
     state = _cc2_read()
     state['player_online'] = time.time() - float(state.get('updated') or 0) < 8
+    state['screen_power'] = _screen_power()
     return state
 
 
@@ -935,7 +937,37 @@ def player_command(req: Request):
     _takeover()   # an emergency message whose time is up ends here (the player asks every second)
     s = _cc2_read()
     return {'command_id': s.get('v6_command_id', 0), 'action': s.get('v6_action', ''), 'item_id': s.get('v6_item_id'),
-            'collection_id': s.get('v6_collection_id'), 'extra': s.get('v6_extra'), 'restart_id': s.get('restart_player_request', 0)}
+            'collection_id': s.get('v6_collection_id'), 'extra': s.get('v6_extra'), 'restart_id': s.get('restart_player_request', 0),
+            'screen': _screen_power()}
+
+
+# ------------------------------------------------------------------ the screen on and off
+# The screen can be switched off from the administration and from CARACAL Fleet: the TV goes to standby over
+# HDMI-CEC where the device and the TV have it, and the HDMI picture goes off (the display's power saving, DPMS).
+# The player does it and keeps it so: it shows nothing while the screen is off, so no video or camera wakes the
+# screen up, and switches the picture off again when something turned it on. It reports what it could do
+# (heartbeat "screen"). The wish is kept in the database, so it outlives a restart of the device.
+def _screen_power():
+    c = con()
+    row = c.execute("SELECT value FROM player_settings WHERE key='screen'").fetchone()
+    c.close()
+    return 'off' if row and row[0] == 'off' else 'on'
+
+
+def _set_screen_power(d):
+    state = d.get('state') if isinstance(d, dict) else None
+    if state not in ('on', 'off'):
+        raise HTTPException(400, 'state must be on or off')
+    c = con()
+    c.execute("INSERT OR REPLACE INTO player_settings(key,value) VALUES('screen',?)", (state,))
+    c.commit()
+    c.close()
+    return {'ok': True, 'state': state, 'since': time.time()}
+
+
+@app.put('/api/player/screen')
+async def player_screen(request: Request, u=Depends(auth)):
+    return _set_screen_power(await request.json())
 
 
 @app.post('/api/v3/player/restart')
@@ -1061,7 +1093,8 @@ def _fleet_collections():
 @app.get('/api/fleet/v1/snapshot')
 def fleet_snapshot(req:Request):
  _fleet_auth(req);state=_cc2_read();state['player_online']=(time.time()-float(state.get('updated') or 0))<8
- player={k:state.get(k) for k in ('current_id','current_name','frozen','collection_frozen','collection_id','remaining','duration','updated','player_online','scroll')}
+ player={k:state.get(k) for k in ('current_id','current_name','frozen','collection_frozen','collection_id','remaining','duration','updated','player_online','scroll','screen')}
+ player['screen_power']=_screen_power()
  requests={'reboot':int(state.get('reboot_request',0)),'restart_player':int(state.get('restart_player_request',0))}
  return {'api_version':2,'runtime':RUNTIME,'version':_caracal_version(),'requests':requests,'assets':rows(_ASSETS_QUERY),'profiles':rows(_FLEET_PROFILE_COLUMNS+' ORDER BY name COLLATE NOCASE,id'),'player':player,'notifications':_fleet_notifications(),
   'admin':_fleet_admin_state(),'overlay':{'enabled':bool(state.get('overlay_enabled',True)),'size':int(state.get('overlay_size',16))},
@@ -1101,6 +1134,9 @@ async def fleet_add_multi(req:Request):
 async def fleet_update_multi(asset_id:int,req:Request):
  _fleet_auth(req);return _update_multi(asset_id,await _fleet_json(req))
 
+@app.put('/api/fleet/v1/player/screen')
+async def fleet_player_screen(req:Request):
+ _fleet_auth(req);return _set_screen_power(await _fleet_json(req))
 @app.post('/api/fleet/v1/player/reload')
 def fleet_player_reload(req:Request):
  _fleet_auth(req);return {'ok':True,'command_id':_player_command('reload')}

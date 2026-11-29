@@ -541,3 +541,19 @@ def test_scroll_and_multi_view(client, local, fleet):
     assert fleet.get('/api/fleet/v1/snapshot').json()['player']['scroll']['max'] == 4000
     for a in (web, mid, fid):
         client.delete(f'/api/assets/{a}')
+
+
+def test_screen_power(client, local, fleet):
+    """The screen off and on: the wish is kept, the player gets it with its commands and reports what it could do."""
+    assert local.get('/api/v6/player/command').json()['screen'] == 'on'
+    assert client.put('/api/player/screen', json={'state': 'dim'}).status_code == 400
+    assert client.put('/api/player/screen', json={'state': 'off'}).json()['state'] == 'off'
+    assert local.get('/api/v6/player/command').json()['screen'] == 'off'
+    local.post('/api/v2/player/heartbeat', json={'current_id': None, 'current_name': '', 'screen': {'state': 'off', 'picture': 'off', 'cec': 'ok', 'tv': 'standby'}})
+    st = client.get('/api/v2/player/status').json()
+    assert st['screen_power'] == 'off' and st['screen']['tv'] == 'standby'
+    snap = fleet.get('/api/fleet/v1/snapshot').json()['player']
+    assert snap['screen_power'] == 'off' and snap['screen']['cec'] == 'ok'
+    assert fleet.put('/api/fleet/v1/player/screen', json={'state': 'on'}).json()['state'] == 'on'
+    assert local.get('/api/v6/player/command').json()['screen'] == 'on'
+    assert TestClient(client.app).put('/api/player/screen', json={'state': 'off'}).status_code == 401   # not signed in

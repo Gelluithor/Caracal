@@ -63,19 +63,19 @@ CDP=None
 MAIN=None   # (x, y, w, h) of the main area when the screen has zones
 def fullscreen(check_only=False):
  # check_only (the periodic check): the window manager is only called when Chromium is not fullscreen
+ if cells['shown']:return   # a multi view: the cells are above the main window, which stays as it is
  if MAIN:return place_main(check_only)
  if CDP is not None:
   try:
-   wid=CDP.send('Browser.getWindowForTarget')['windowId']
-   if CDP.send('Browser.getWindowBounds',{'windowId':wid})['bounds'].get('windowState')!='fullscreen':
-    CDP.send('Browser.setWindowBounds',{'windowId':wid,'bounds':{'windowState':'fullscreen'}});print('Chromium window switched to fullscreen',flush=True)
+   if window_state(CDP,'fullscreen'):print('Chromium window switched to fullscreen',flush=True)
    elif check_only:return
   except Exception as e:print('fullscreen',e,flush=True)
  # the window manager is told as well (EWMH); wmctrl changes at most two properties per call
  env=dict(os.environ,DISPLAY=':0',XAUTHORITY='/home/caracal/.Xauthority')
  try:
+  skip=set(cell_windows())
   for wid in subprocess.check_output(['xdotool','search','--onlyvisible','--class','chromium'],text=True,env=env,stderr=subprocess.DEVNULL).split():
-   if wid in cells['wids']:continue   # the cells of a multi view keep their places
+   if wid in skip:continue   # the cells of a multi view keep their places
    subprocess.run(['wmctrl','-i','-r',wid,'-b','remove,above,hidden'],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL);subprocess.run(['wmctrl','-i','-r',wid,'-b','add,fullscreen'],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
  except Exception:pass
 
@@ -107,13 +107,11 @@ def windows(cls):
 def place_main(check_only=False):
  if CDP is not None:
   try:
-   wid=CDP.send('Browser.getWindowForTarget')['windowId'];b=CDP.send('Browser.getWindowBounds',{'windowId':wid})['bounds']
-   if b.get('windowState')!='normal':CDP.send('Browser.setWindowBounds',{'windowId':wid,'bounds':{'windowState':'normal'}})
-   if (b.get('left'),b.get('top'),b.get('width'),b.get('height'))!=MAIN:CDP.send('Browser.setWindowBounds',{'windowId':wid,'bounds':dict(zip(('left','top','width','height'),MAIN))})
-   elif check_only:return
+   if not window_state(CDP,'normal',MAIN) and check_only:return
   except Exception as e:print('layout',e,flush=True)
+ skip=set(cell_windows())
  for wid in windows('^chromium$|^Chromium$'):
-  if wid not in cells['wids']:undecorate(wid,MAIN)
+  if wid not in skip:undecorate(wid,MAIN)
 def start_zones(lay,w,h):
  global MAIN
  stop_zones()
@@ -145,7 +143,7 @@ OFFLINE_PAGE='''<body style="margin:0;height:100vh;display:grid;place-items:cent
 def offline(page,a,error):
  import html
  print('Item',a.get('name'),'did not load:',str(error)[:200],flush=True)
- try:page.set_content(OFFLINE_PAGE%html.escape(str(a.get('name') or '')))
+ try:set_page(page,OFFLINE_PAGE%html.escape(str(a.get('name') or '')))
  except Exception:pass
 
 # CARACAL_COOKIE_ACCEPT_V2
@@ -237,6 +235,32 @@ def apply_dark(page,mode,cdp=None):
  except Exception as e:print('automatic dark mode',e,flush=True)
  dark_applied[page]=mode
 
+def background(cdp,dark):
+ # what shows between two pages, before the next one paints: dark when the next page is dark, so a dark page
+ # does not flash white on its way in (Chromium's own blank page is white)
+ try:
+  if cdp is not None:cdp.send('Emulation.setDefaultBackgroundColorOverride',{'color':{'r':16,'g':19,'b':26,'a':1}} if dark else {})
+ except Exception as e:print('background',e,flush=True)
+def go(page,url,mode='off',cdp=None,dark_bg=None,timeout=45000):
+ # The page on the screen keeps its look until the next document has come: switching the dark mode earlier
+ # turned a dark page white for the moment the next one took to load.
+ cdp=cdp if cdp is not None else CDP
+ dark_bg=mode in ('dark','force') if dark_bg is None else dark_bg
+ if dark_bg:background(cdp,True)
+ try:
+  page.goto(url,wait_until='commit',timeout=timeout)
+  apply_dark(page,mode,cdp)
+  page.wait_for_load_state('domcontentloaded',timeout=timeout)
+ finally:
+  if dark_bg:background(cdp,False)
+def set_page(page,html):
+ # a page of our own (a picture, a video, a message): it has its own dark background, the dark mode goes off after it
+ page.set_content(html);apply_dark(page,'off')
+def widget_dark(url):
+ return 'theme=light' not in str(url)
+def is_widget_url(url):
+ return str(url).startswith(BASE+'/widgets?')
+
 # Where a website starts. The element that scrolls is the one under the middle of the screen (Grafana and many web
 # apps scroll an inner container, not the page), otherwise the page itself. Returns [x, y, the most y can be].
 SCROLL_JS=r"""a=>{const can=e=>{if(!e||e===document.body||e===document.documentElement)return false;const s=getComputedStyle(e);return /(auto|scroll|overlay)/.test(s.overflowY+s.overflowX)&&(e.scrollHeight>e.clientHeight+2||e.scrollWidth>e.clientWidth+2)};
@@ -268,7 +292,7 @@ def camera_grid(n,w,h,layout='auto'):
 def camera_args(url,cell,audio=False):
  cw,ch,x,y=cell
  return ['mpv','--no-config','--really-quiet','--title='+CAMERA_TAG,'--no-border','--ontop','--no-osc','--no-input-default-bindings',
-  '--input-vo-keyboard=no','--cursor-autohide=always','--keepaspect=yes','--profile=low-latency','--untimed','--cache=no',
+  '--input-vo-keyboard=no','--cursor-autohide=always','--stop-screensaver=no','--keepaspect=yes','--profile=low-latency','--untimed','--cache=no',
   '--rtsp-transport=tcp','--hwdec=auto-safe','--network-timeout=10',f'--geometry={cw}x{ch}+{x}+{y}']+([] if audio else ['--no-audio'])+[url]
 def stop_cameras():
  for p in cameras['procs']:
@@ -298,98 +322,178 @@ def watch_cameras():
    print('camera stream ended, starting it again',flush=True)
    cameras['procs'][i]=subprocess.Popen(cameras['specs'][i],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
 # Several things on one screen: every cell is an app window of the same browser (a second Chromium started with the
-# same profile only asks the running one to open it), so the cells share its logins. The window manager keeps
-# Chromium windows full screen: a cell leaves full screen over DevTools first, then gets its place.
+# same profile only asks the running one to open it), so the cells share its logins. The windows only ever change
+# their stacking: hidden cells wait below the main window (on a blank page), a multi view loads its pages into them
+# there, at their places and sizes, and then raises them all at once; going on, the next item loads in the main
+# window under the cells and the cells go below again. Nothing is opened, resized or minimized on the way, which is
+# what flickered: a new window first shows full screen until it gets its place.
 WIDGET_PREFIX='caracal-widget:'
-cells={'pages':[],'cdps':[],'wids':[],'rects':[],'item':None}
+CELL_BLANK='data:text/html,<title>caracal-cell-%d</title><meta name="color-scheme" content="dark"><body style="margin:0;background:#000">'
+cells={'pages':[],'cdps':[],'rects':[],'item':None,'shown':False}
+def window_state(cdp,state,rect=None):
+ # the window to 'normal' (at rect) or 'fullscreen'; Chromium changes between states only through 'normal'.
+ # True when something had to change.
+ wid=cdp.send('Browser.getWindowForTarget')['windowId'];b=cdp.send('Browser.getWindowBounds',{'windowId':wid})['bounds'];now=b.get('windowState')
+ if state=='normal':
+  if now=='normal' and (not rect or (b.get('left'),b.get('top'),b.get('width'),b.get('height'))==tuple(rect)):return False
+  if now!='normal':cdp.send('Browser.setWindowBounds',{'windowId':wid,'bounds':{'windowState':'normal'}})
+  if rect:cdp.send('Browser.setWindowBounds',{'windowId':wid,'bounds':dict(zip(('left','top','width','height'),rect))})
+  return True
+ if now==state:return False
+ if now!='normal':cdp.send('Browser.setWindowBounds',{'windowId':wid,'bounds':{'windowState':'normal'}})
+ cdp.send('Browser.setWindowBounds',{'windowId':wid,'bounds':{'windowState':state}})
+ return True
+def cell_windows(i=None):
+ # the X windows of a cell, by the name Chromium gives an app window from its first address (it stays, unlike the title)
+ try:return subprocess.check_output(['xdotool','search','--onlyvisible','--classname','caracal-cell-%s_'%('[0-9]+' if i is None else i)],
+                                    text=True,env=XENV(),stderr=subprocess.DEVNULL).split()
+ except Exception:return []
+def keep_picture(wids):
+ # X fills a window that comes up again with its background (light grey for Chromium) until Chromium draws it,
+ # which flashed when the main window came back over the cells; without a background X leaves what was there
+ try:
+  import ctypes
+  x=ctypes.cdll.LoadLibrary('libX11.so.6');x.XOpenDisplay.restype=ctypes.c_void_p
+  d=x.XOpenDisplay(os.getenv('DISPLAY',':0').encode())
+  if not d:return
+  for w in wids:x.XSetWindowBackgroundPixmap(ctypes.c_void_p(d),ctypes.c_ulong(int(w)),ctypes.c_ulong(0))
+  x.XFlush(ctypes.c_void_p(d));x.XCloseDisplay(ctypes.c_void_p(d))
+ except Exception as e:print('window background',e,flush=True)
+def main_windows():
+ skip=set(cell_windows())
+ return [w for w in windows('^chromium$|^Chromium$') if w not in skip]
+def wm(wid,*args):
+ subprocess.run(['wmctrl','-i','-r',wid]+list(args),env=XENV(),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+def activate(wid):
+ subprocess.run(['wmctrl','-i','-a',wid],env=XENV(),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
 def multi_rects(layout,area):
  x,y,w,h=area;hw,hh,tw=w//2,h//2,w//3;bw=w*2//3
  return {'2':[(x,y,hw,h),(x+hw,y,w-hw,h)],'2v':[(x,y,w,hh),(x,y+hh,w,h-hh)],
          '3':[(x,y,tw,h),(x+tw,y,tw,h),(x+2*tw,y,w-2*tw,h)],
          '1+2':[(x,y,bw,h),(x+bw,y,w-bw,hh),(x+bw,y+hh,w-bw,h-hh)],
          '2x2':[(x,y,hw,hh),(x+hw,y,w-hw,hh),(x,y+hh,hw,h-hh),(x+hw,y+hh,w-hw,h-hh)]}.get(layout,[])
-def place_cell(i):
- rect=cells['rects'][i]
- try:
-  cdp=cells['cdps'][i];wid=cdp.send('Browser.getWindowForTarget')['windowId']
-  if cdp.send('Browser.getWindowBounds',{'windowId':wid})['bounds'].get('windowState')!='normal':cdp.send('Browser.setWindowBounds',{'windowId':wid,'bounds':{'windowState':'normal'}})
-  cdp.send('Browser.setWindowBounds',{'windowId':wid,'bounds':dict(zip(('left','top','width','height'),rect))})
+def stack_cell(i,up):
+ # above everything (on the screen) or below the main window (hidden, still drawn, so it is ready when it comes up)
+ for wid in cell_windows(i):
+  wm(wid,'-b','remove,below' if up else 'remove,above');wm(wid,'-b','add,above' if up else 'add,below')
+def place_cell(i,rect=None,force=True):
+ # force: the frame and the place are set again even when Chromium reports the right bounds (right after opening)
+ rect=rect or cells['rects'][i];moved=False
+ try:moved=window_state(cells['cdps'][i],'normal',rect)
  except Exception as e:print('cell',i,e,flush=True)
- if cells['wids'][i]:
-  undecorate(cells['wids'][i],rect)
-  subprocess.run(['wmctrl','-i','-r',cells['wids'][i],'-b','add,above'],env=XENV(),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-def open_cells(ctx,n):
+ if moved or force:
+  for wid in cell_windows(i):undecorate(wid,rect)
+def open_cells(ctx,n,area):
+ # a missing cell opens (the window manager shows it full screen for a moment) and goes below the main window at once
  while len(cells['pages'])<n:
   i=len(cells['pages'])
   with ctx.expect_page(timeout=15000) as info:
-   subprocess.Popen(['/usr/bin/chromium','--user-data-dir='+PROFILE,'--no-sandbox',f'--app=data:text/html,<title>caracal-cell-{i}</title>'],env=XENV(),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-  p=info.value;cells['pages'].append(p);cells['cdps'].append(p.context.new_cdp_session(p));cells['wids'].append('')
- while len(cells['pages'])>n:close_cell(len(cells['pages'])-1)
- # the X window of each cell, found by its title before a website replaces it
- for i,p in enumerate(cells['pages']):
-  if cells['wids'][i]:continue
-  try:p.goto(f'data:text/html,<title>caracal-cell-{i}</title><body style="background:#000">')
-  except Exception:pass
-  for _ in range(30):
-   found=windows_named(f'caracal-cell-{i}( |$)')
-   if found:cells['wids'][i]=found[0];break
+   subprocess.Popen(['/usr/bin/chromium','--user-data-dir='+PROFILE,'--no-sandbox','--app='+CELL_BLANK%i],env=XENV(),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+  p=info.value;cells['pages'].append(p);cells['cdps'].append(p.context.new_cdp_session(p))
+  for _ in range(30):   # its X window, to put it below
+   if cell_windows(i):break
    time.sleep(.1)
-def windows_named(pattern):
- try:return subprocess.check_output(['xdotool','search','--onlyvisible','--name',pattern],text=True,env=XENV(),stderr=subprocess.DEVNULL).split()
- except Exception:return []
+  stack_cell(i,False);place_cell(i,area)
+ if not cells['shown']:   # the main window keeps the focus (and so the top) while the cells are hidden
+  for w in main_windows():activate(w)
 def close_cell(i):
- p=cells['pages'].pop(i);cells['cdps'].pop(i);cells['wids'].pop(i);dark_applied.pop(p,None)
+ p=cells['pages'].pop(i);cells['cdps'].pop(i);dark_applied.pop(p,None)
+ if i<len(cells['rects']):cells['rects'].pop(i)
  try:p.close()
  except Exception:pass
 def close_cells():
  while cells['pages']:close_cell(len(cells['pages'])-1)
- cells.update(rects=[],item=None)
+ cells.update(rects=[],item=None,shown=False)
+def blank_cell(i):
+ # a hidden cell gives its page up: a dashboard nobody sees would only take memory
+ try:cells['pages'][i].goto(CELL_BLANK%i);apply_dark(cells['pages'][i],'off',cells['cdps'][i])
+ except Exception:pass
+def show_main():
+ # after a multi view: the next item is in the main window already; the cells go below it
+ if not cells['shown']:return
+ cells.update(shown=False,item=None)
+ keep_picture(main_windows())
+ for w in main_windows():activate(w)   # focused, so a full-screen window is above everything
+ for i in range(len(cells['pages'])):stack_cell(i,False)
+ fullscreen()
+ for i in range(len(cells['pages'])):blank_cell(i)
 def watch_cells():
- # a cell that the window manager or Chromium moved goes back to its place
- for i,cdp in enumerate(cells['cdps']):
-  try:
-   b=cdp.send('Browser.getWindowBounds',{'windowId':cdp.send('Browser.getWindowForTarget')['windowId']})['bounds']
-   if (b.get('left'),b.get('top'),b.get('width'),b.get('height'))!=cells['rects'][i] or b.get('windowState')!='normal':place_cell(i)
+ # a cell that the window manager or Chromium moved goes back to its place; the cells stay above, and the main
+ # window must not have the focus (a focused full-screen window comes over windows that are above)
+ for i in range(len(cells['rects'])):
+  try:place_cell(i,force=False);stack_cell(i,True)
   except Exception as e:print('cell watch',e,flush=True)
+ try:
+  active=subprocess.check_output(['xdotool','getactivewindow'],text=True,env=XENV(),stderr=subprocess.DEVNULL).strip()
+  if active and str(int(active)) in {str(int(w)) for w in main_windows()}:
+   first=cell_windows(0)
+   if first:activate(first[0])
+ except Exception:pass
 def show_multi(page,a):
- rects=multi_rects(a.get('layout'),MAIN or (0,0)+display_size());specs=(a.get('cells') or [])[:len(rects)]
- page.set_content('<body style="margin:0;background:#000"></body>')
- open_cells(page.context,len(specs));cells.update(rects=rects[:len(specs)],item=a.get('id'))
- for i in range(len(specs)):place_cell(i)
- time.sleep(.5)
- for i in range(len(specs)):place_cell(i)   # the window manager settles after the first move
+ area=MAIN or (0,0)+display_size();rects=multi_rects(a.get('layout'),area);specs=(a.get('cells') or [])[:len(rects)]
+ if not specs:show_main();set_page(page,'<body style="margin:0;background:#000"></body>');return
+ before=len(cells['rects']) if cells['shown'] else 0   # cells on the screen already (from another multi view)
+ open_cells(page.context,len(specs),area)
+ for i in range(len(specs),before):stack_cell(i,False);blank_cell(i)   # the cells it does not need go below
+ loaded=[None]*len(specs)
+ # loaded at their places, below the item still on the screen; from another multi view the hidden cells come first
+ # and come up at once, then the ones on the screen change in place
+ for i in list(range(before,len(specs)))+list(range(min(before,len(specs)))):
+  cell={**specs[i],'name':f"{a.get('name')} · {i+1}"}
+  place_cell(i,rects[i])
+  try:loaded[i]=load_web(cells['pages'][i],cell,cells['cdps'][i])
+  except Exception as e:print('cell',i,'did not load:',e,flush=True);offline(cells['pages'][i],cell,e);loaded[i]=False
+  if before:keep_picture(cell_windows(i));stack_cell(i,True)
+ cells.update(rects=rects[:len(specs)],item=a.get('id'),shown=True)
+ keep_picture(cell_windows())
+ for i in range(len(specs)):stack_cell(i,True)
+ first=cell_windows(0)
+ if first:activate(first[0])   # the focus leaves the main window, which goes under the cells
+ time.sleep(.3)
+ set_page(page,'<body style="margin:0;background:#000"></body>')   # the covered main window gives its page up
  for i,cell in enumerate(specs):
-  try:show_web(cells['pages'][i],{**cell,'name':f"{a.get('name')} · {i+1}"},cells['cdps'][i],cookie_wait=3.0)
-  except Exception as e:print('cell',i,'did not load:',e,flush=True);offline(cells['pages'][i],{'name':a.get('name')},e)
- watch_cells()
+  if loaded[i]:finish_web(cells['pages'][i],cell,cookie_wait=3.0)
 def scroll_target(page,cell):
- return cells['pages'][cell] if cells['pages'] and cell<len(cells['pages']) else page
+ return cells['pages'][cell] if cells['shown'] and cell<len(cells['pages']) else page
 def show(page,a):
  if cameras['procs']:stop_cameras()
- if a['kind']!='multi' and cells['pages']:close_cells()
- apply_dark(page,a.get('dark') if a['kind']=='web' else 'off')
+ if a['kind']=='multi':return show_multi(page,a)
  if a['kind']=='takeover':   # an emergency message from CARACAL Fleet
-  page.goto(BASE+'/takeover',wait_until='domcontentloaded',timeout=45000)
+  go(page,BASE+'/takeover',dark_bg=True)
+  show_main()
   if MAIN:   # the whole screen: the zones step aside
    try:CDP.send('Browser.setWindowBounds',{'windowId':CDP.send('Browser.getWindowForTarget')['windowId'],'bounds':{'left':0,'top':0,'width':display_size()[0],'height':display_size()[1]}})
    except Exception:pass
    stop_zones()
   return
  if a['kind']=='camera':
+  set_page(page,'<body style="margin:0;background:#000"></body>');show_main()
   error=start_cameras(a)
-  page.set_content('<body style="margin:0;background:#000;color:#94a3b8;display:grid;place-items:center;height:100vh;font:26px DejaVu Sans,sans-serif">'+(error or '')+'</body>')
+  if error:set_page(page,'<body style="margin:0;background:#000;color:#94a3b8;display:grid;place-items:center;height:100vh;font:26px DejaVu Sans,sans-serif">'+error+'</body>')
   return
- if a['kind']=='multi':return show_multi(page,a)
- if a['kind']=='web':show_web(page,a)
- elif a['kind']=='image':page.set_content(f'<body style="margin:0;background:#000;overflow:hidden"><img src="{BASE+a["source"]}" style="width:100vw;height:100vh;object-fit:contain"></body>')
- else:page.set_content(f'<body style="margin:0;background:#000;overflow:hidden"><video src="{BASE+a["source"]}" autoplay muted loop style="width:100vw;height:100vh;object-fit:contain"></video></body>')
-def show_web(page,a,cdp=None,cookie_wait=8.0):
- # a website (or a widget of this node) with its login, size, dark mode and where it starts
- apply_dark(page,a.get('dark'),cdp)
- if str(a.get('source','')).startswith(WIDGET_PREFIX):
-  try:page.goto(BASE+'/widgets?'+a['source'][len(WIDGET_PREFIX):],wait_until='domcontentloaded',timeout=45000)
+ if a['kind']=='web':show_web(page,a,ready=show_main)
+ else:
+  if a['kind']=='image':set_page(page,f'<body style="margin:0;background:#000;overflow:hidden"><img src="{BASE+a["source"]}" style="width:100vw;height:100vh;object-fit:contain"></body>')
+  else:set_page(page,f'<body style="margin:0;background:#000;overflow:hidden"><video src="{BASE+a["source"]}" autoplay muted loop style="width:100vw;height:100vh;object-fit:contain"></video></body>')
+  show_main()
+def show_web(page,a,cdp=None,cookie_wait=8.0,ready=None):
+ # a website (or a widget of this node) with its login, size, dark mode and where it starts; ready() runs once the
+ # page is there (before the cookie banner and the scroll position)
+ try:
+  if load_web(page,a,cdp):
+   if ready:ready();ready=None
+   finish_web(page,a,cookie_wait)
+ finally:
+  if ready:ready()
+def load_web(page,a,cdp=None):
+ # the page itself; False when there is nothing more to do (a widget, a page that did not load)
+ src=str(a.get('source',''))
+ if src.startswith(WIDGET_PREFIX) or is_widget_url(src):
+  url=BASE+'/widgets?'+src[len(WIDGET_PREFIX):] if src.startswith(WIDGET_PREFIX) else src
+  try:go(page,url,'off',cdp,dark_bg=widget_dark(url))
   except Exception as e:offline(page,a,e)
-  return
+  return False
+ mode=a.get('dark')
  pid=a.get('auth_profile_id');pr=get('/api/player/profile/'+str(pid)) if pid else None
  if pr and pr.get('auth_type')=='http':show_http_auth(page,a,pr)
  elif pr:
@@ -404,18 +508,72 @@ def show_web(page,a,cdp=None,cookie_wait=8.0):
     except Exception:pass
     page.wait_for_timeout(1500)
    except Exception as e:print('Login',pr.get('name'),'failed:',e,flush=True)
-  try:page.goto(pr['target_url'],wait_until='domcontentloaded',timeout=45000)
-  except Exception as e:offline(page,a,e);return
+  try:go(page,pr['target_url'],mode,cdp)
+  except Exception as e:offline(page,a,e);return False
  else:
-  try:page.goto(a['source'],wait_until='domcontentloaded',timeout=45000)
-  except Exception as e:offline(page,a,e);return
- z=float(a.get('scale') or 1);page.evaluate("z=>{document.documentElement.style.zoom=String(z);document.body.style.zoom=String(z)}",z)
+  try:go(page,a['source'],mode,cdp)
+  except Exception as e:offline(page,a,e);return False
+ apply_dark(page,mode,cdp)   # also after a log-in, whose pages came before the target
+ z=float(a.get('scale') or 1)
+ try:page.evaluate("z=>{document.documentElement.style.zoom=String(z);document.body.style.zoom=String(z)}",z)
+ except Exception as e:print('zoom',e,flush=True)
+ return True
+def finish_web(page,a,cookie_wait=8.0):
  auto_accept_all_cookies(page,cookie_wait)
  apply_scroll(page,a)
+# The screen on and off (the administration, CARACAL Fleet). Off: the TV to standby over HDMI-CEC first (it needs
+# the HDMI picture to hear the device), then the picture off (DPMS: the TV gets no signal, a monitor sleeps). On:
+# the picture first, then the TV on and switched to this input. The player shows nothing meanwhile.
+def xset(*args):
+ env=dict(os.environ,DISPLAY=os.getenv('DISPLAY',':0'))
+ if 'XAUTHORITY' not in env and os.path.exists('/home/caracal/.Xauthority'):env['XAUTHORITY']='/home/caracal/.Xauthority'
+ try:r=subprocess.run(['xset',*args],env=env,capture_output=True,text=True,timeout=10);return r.returncode,r.stdout+r.stderr
+ except Exception as e:return 1,str(e)
+def picture_state():
+ # 'on' / 'off' from the display's power saving; None where the display has none (a virtual one)
+ code,out=xset('q')
+ if code or 'Monitor is' not in out:return None
+ return 'off' if re.search(r'Monitor is (Off|in Standby|in Suspend)',out) else 'on'
+def picture(on):
+ for args in ([('+dpms',),('dpms','force','on'),('-dpms',),('s','off'),('s','noblank')] if on else [('+dpms',),('dpms','0','0','0'),('dpms','force','off')]):
+  xset(*args)
+ return picture_state()
+def cec_ctl(dev,*args):
+ try:r=subprocess.run(['cec-ctl','-d',dev,*args],capture_output=True,text=True,timeout=8);return r.returncode,r.stdout+r.stderr
+ except Exception as e:return 1,str(e)
+def cec(on):
+ # {'cec': 'ok' | 'none' (no CEC here) | 'no_tv' (no TV that speaks CEC on the HDMI ports) | 'no_answer' | 'failed', 'tv': its power}
+ import glob,shutil
+ devs=sorted(glob.glob('/dev/cec[0-9]*'))
+ if not devs or not shutil.which('cec-ctl'):return {'cec':'none'}
+ dev=pa=None
+ for d in devs:   # the HDMI port with the TV: its adapter gets a physical address from the TV (f.f.f.f without one)
+  code,out=cec_ctl(d,'--playback','--osd-name','CARACAL')
+  m=re.search(r'Physical Address\s*:\s*([0-9a-f]\.[0-9a-f]\.[0-9a-f]\.[0-9a-f])',out)
+  if m and m.group(1)!='f.f.f.f':dev,pa=d,m.group(1);break
+ if not dev:return {'cec':'no_tv'}
+ if on:
+  code,out=cec_ctl(dev,'--to','0','--image-view-on')
+  cec_ctl(dev,'--to','15','--active-source','phys-addr='+pa)   # the TV switches to this input
+ else:code,out=cec_ctl(dev,'--to','0','--standby')
+ if re.search(r'nack|not acknowledged|max retries',out,re.I):return {'cec':'no_answer'}
+ if code:print('HDMI-CEC',out[-300:],flush=True);return {'cec':'failed'}
+ time.sleep(1)
+ code,out=cec_ctl(dev,'--to','0','--give-device-power-status')
+ m=re.search(r'pwr-state:\s*([a-z][a-z -]*?)\s*\(',out)
+ return {'cec':'ok','tv':m.group(1) if m else None}
+def screen_power(on):
+ if on:
+  state=picture(True);time.sleep(1);r=cec(True)
+ else:
+  r=cec(False);state=picture(False)
+ r.update(state='on' if on else 'off',picture=state,at=time.time())
+ print('Screen',r,flush=True)
+ return r
 resume_index=0   # where the playlist continues after the browser was restarted
 def run():
  global CDP,resume_index
- CDP=None;dark_applied.clear();cells.update(pages=[],cdps=[],wids=[],rects=[],item=None);w,h=display_size();os.makedirs(PROFILE,exist_ok=True)
+ CDP=None;dark_applied.clear();cells.update(pages=[],cdps=[],rects=[],item=None,shown=False);w,h=display_size();os.makedirs(PROFILE,exist_ok=True)
  stop_cameras();subprocess.run(['pkill','-f','--title='+CAMERA_TAG],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)   # left over by a restart
  subprocess.run(['pkill','-f','--class=caracal-zone-'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
  with sync_playwright() as pw:
@@ -423,7 +581,14 @@ def run():
   start_zones(layout,w,h)
   ctx=pw.chromium.launch_persistent_context(PROFILE,headless=False,executable_path='/usr/bin/chromium',ignore_default_args=['--enable-automation'],no_viewport=True,ignore_https_errors=True,args=chromium_args(w,h,MAIN))
   if LOW_MEMORY:print(f'Small memory ({TOTAL_MB} MB): Chromium runs in its low-end mode',flush=True)
-  page=ctx.pages[0] if ctx.pages else ctx.new_page();CDP=ctx.new_cdp_session(page);time.sleep(2);fullscreen();idx=resume_index;cur=None;mode='normal';collection_id=None;collection_index=0;remaining=0;duration=0;last_cmd=-1;last_fs=0;restart_id=None;items=[];items_at=0;adjust_until=0;scroll_cell=0
+  page=ctx.pages[0] if ctx.pages else ctx.new_page();CDP=ctx.new_cdp_session(page);time.sleep(2);fullscreen()
+  # the cells of a multi view open now, while the screen is still black, not over an item later
+  page.set_content('<body style="margin:0;background:#000"></body>')
+  want=max([len(x.get('cells') or []) for x in get('/api/player/playlist-expanded',[]) or [] if x.get('kind')=='multi']+[0])
+  if want:
+   try:open_cells(ctx,min(want,4),MAIN or (0,0)+(w,h))
+   except Exception as e:print('cells',e,flush=True)
+  idx=resume_index;cur=None;mode='normal';collection_id=None;collection_index=0;remaining=0;duration=0;last_cmd=-1;last_fs=0;restart_id=None;items=[];items_at=0;adjust_until=0;scroll_cell=0;screen_on=True;screen={};screen_check=0;takeover=False
   while True:
    # the playlist changes rarely: every 5 s (and right after a command); commands are checked every second
    if time.time()-items_at>=5:
@@ -431,10 +596,28 @@ def run():
     takeover=any(x.get('kind')=='takeover' for x in items)
     if not takeover and (get('/api/player/layout',layout) or {})!=layout:raise RuntimeError('screen layout changed')
     if MAIN and not takeover and not zones['procs']:raise RuntimeError('emergency message ended, zones come back')
+    # no multi view in the playlist any more: the kept cells are closed
+    if cells['pages'] and not cells['shown'] and not any(x.get('kind')=='multi' for x in items):close_cells()
    cmd=get('/api/v6/player/command',{}) or {};cid=int(cmd.get('command_id') or 0)
    # a restart requested from the admin UI (Docker: the container restarts the player after it exits)
    if restart_id is None:restart_id=cmd.get('restart_id',0)
    elif cmd.get('restart_id',restart_id)!=restart_id:print('PLAYER RESTART REQUESTED',flush=True);raise SystemExit(0)
+   # the screen off: nothing plays (no video or camera wakes it up) until it is on again; an emergency message
+   # switches it on for its time
+   want=cmd.get('screen')!='off' or takeover
+   if want!=screen_on:
+    screen_on=want
+    if not want:stop_cameras();set_page(page,'<body style="margin:0;background:#000"></body>');show_main()
+    screen=screen_power(want);screen_check=time.time()
+    if want:   # the playlist goes on where it was; the administration hears it at once, not after the first item
+     cur=None;mode='normal';collection_id=None
+     post('/api/v2/player/heartbeat',{'current_id':None,'current_name':'','frozen':False,'collection_frozen':False,'remaining':None,'duration':None,'screen':screen})
+   if not screen_on:
+    last_cmd=cid
+    if time.time()-screen_check>30:   # something (a key, a mouse) woke the picture up: off again
+     screen_check=time.time()
+     if picture_state()=='on':xset('dpms','force','off')
+    post('/api/v2/player/heartbeat',{'current_id':None,'current_name':'','frozen':False,'collection_frozen':False,'remaining':None,'duration':None,'screen':screen});time.sleep(1);continue
    if cid!=last_cmd:
     if last_cmd!=-1:items=get('/api/player/playlist-expanded',items) or [];items_at=time.time()
     last_cmd=cid;action=cmd.get('action');item_id=cmd.get('item_id');requested_collection=cmd.get('collection_id')
@@ -464,18 +647,19 @@ def run():
       cur=None;remaining=0
    if not items:
     if cameras['procs']:stop_cameras()
-    if cur is not None:cur=None;page.set_content('<body style="margin:0;background:#000;color:#fff;display:grid;place-items:center;height:100vh;font:30px system-ui">CARACAL<br><small>Playlist je prázdný</small></body>')
+    if cur is not None:cur=None;set_page(page,'<body style="margin:0;background:#000;color:#fff;display:grid;place-items:center;height:100vh;font:30px system-ui">CARACAL<br><small>Playlist je prázdný</small></body>');show_main()
     post('/api/v2/player/heartbeat',{'current_id':None,'current_name':'','frozen':False,'collection_frozen':False,'remaining':None,'duration':None});time.sleep(1);continue
    if cur is None:cur=items[idx%len(items)];show(page,cur);duration=max(5,int(cur.get('duration') or 30));remaining=duration;fullscreen()
    frozen=mode=='single-freeze';collection_frozen=mode in ('collection-freeze','collection-temporary')
    beat={'current_id':cur['id'],'current_name':cur['name'],'frozen':frozen,'collection_frozen':collection_frozen,'collection_id':collection_id,'remaining':None if frozen else remaining,'duration':duration}
+   if screen:beat['screen']=screen
    if time.time()<adjust_until:   # only while the position is being set: one small script a second
     got=scroll(scroll_target(page,scroll_cell),dy=0)
     if got:beat['scroll']={'item_id':cur['id'],'cell':scroll_cell,'x':got[0],'y':got[1],'max':got[2]}
    post('/api/v2/player/heartbeat',beat)
    if time.time()-last_fs>4:
     if zones['procs']:watch_zones()
-    if cells['pages']:watch_cells()
+    if cells['shown']:watch_cells()
     if cameras['procs']:watch_cameras()
     else:fullscreen(True)
     last_fs=time.time()

@@ -67,6 +67,9 @@ on the system with the classic installation). Logins of websites are stored encr
 - **Where a page starts:** a website or a Grafana dashboard can start scrolled down. Set it on a live picture of the
   screen: the item stays on the TV, the wheel or the buttons scroll the real page, *Save this position*. Pages that
   scroll an inner panel (Grafana, web apps) work too, and the TV never shows a scroll bar
+- **Screen off and on:** one button on the overview (or CARACAL Fleet, also by a schedule). The TV goes to standby
+  over HDMI-CEC where it has it, the HDMI signal goes off, and nothing plays until the screen is on again; the
+  overview says what the TV answered (or how to switch CEC on in the TV's settings)
 
 ### Control it live
 

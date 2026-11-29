@@ -386,6 +386,7 @@ const live = { timer: null, lastId: null, overlay: null };
 
 function liveLabel(s) {
   if (!s || !s.player_online) return ['bad', T('Přehrávač offline', 'Player offline')];
+  if (s.screen_power === 'off') return ['frozen', T('Obrazovka vypnutá', 'Screen off')];
   if (s.collection_frozen) return ['frozen', T('Kolekce zamražena', 'Collection frozen')];
   if (s.frozen) return ['frozen', T('Zamraženo', 'Frozen')];
   return ['ok', T('Přehrává se', 'Playing')];
@@ -430,15 +431,44 @@ function drawLive() {
   $('.prog i', scr).style.width = p + '%';
   if (live.lastId !== null && id !== live.lastId) { scr.classList.remove('switched'); void scr.offsetWidth; scr.classList.add('switched'); }
   live.lastId = id;
-  const frozen = s && (s.frozen || s.collection_frozen);
-  $('#nowCount').textContent = !s || !s.player_online ? '—' : frozen ? T('Zamraženo', 'Frozen') : s.remaining == null ? '—' : `${s.remaining} s`;
-  $('#nowCountLabel').textContent = !s || !s.player_online ? T('Přehrávač neodpovídá', 'The player does not answer') : frozen ? T('až do odmrazení', 'until resumed') : T('do další položky', 'to the next item');
-  $('#liveResume').hidden = !frozen;
+  const frozen = s && (s.frozen || s.collection_frozen), off = s && s.screen_power === 'off';
+  if (off) $('.screen-name', scr).textContent = T('Obrazovka je vypnutá', 'The screen is off');
+  if (off) $('.screen-sub', scr).textContent = T('Nic se nepřehrává, dokud ji nezapnete', 'Nothing plays until you switch it on');
+  $('#nowCount').textContent = !s || !s.player_online ? '—' : off ? '—' : frozen ? T('Zamraženo', 'Frozen') : s.remaining == null ? '—' : `${s.remaining} s`;
+  $('#nowCountLabel').textContent = !s || !s.player_online ? T('Přehrávač neodpovídá', 'The player does not answer') : off ? T('obrazovka vypnutá', 'screen off') : frozen ? T('až do odmrazení', 'until resumed') : T('do další položky', 'to the next item');
+  $('#liveResume').hidden = !frozen || off;
+  if (off) $('.prog i', scr).style.width = '0%';
+  // while the screen is off the player takes no commands: the controls wait
+  document.querySelectorAll('.now-side [data-do="next"], .now-side [data-do="reloadPage"], #liveShow, #liveFreeze, #liveSelect').forEach(x => {
+    x.disabled = !!off;
+    if (off) x.title = T('Obrazovka je vypnutá', 'The screen is off');
+    else if (x.dataset.do === 'reloadPage') x.title = T('Načte položku na obrazovce znovu, její čas běží dál', 'Loads the item on the screen again, its time goes on');
+    else x.removeAttribute('title');
+  });
+  drawScreenPower(s);
   const sel = $('#liveSelect');
   if (sel && id != null && document.activeElement !== sel && !sel.dataset.touched) {
     const v = (Number(id) >= 100000 ? 'dashboard:' : 'asset:') + id;
     if (sel.value !== v && [...sel.options].some(o => o.value === v)) { sel.value = v; liveSelectChanged(); }
   }
+}
+// The screen on and off: the button, and what the player could do the last time (HDMI-CEC, the HDMI picture)
+function drawScreenPower(s) {
+  const b = $('#screenPower'), note = $('#screenNote');
+  if (!b) return;
+  const off = s && s.screen_power === 'off';
+  b.innerHTML = off ? `${icon('sun')}<span>${T('Zapnout obrazovku', 'Switch the screen on')}</span>` : `${icon('moon')}<span>${T('Vypnout obrazovku', 'Switch the screen off')}</span>`;
+  b.classList.toggle('primary', !!off);
+  const r = s && s.screen, fresh = r && r.state === s.screen_power;
+  const text = !fresh ? '' : {
+    ok: r.state === 'off' ? T('Televize přešla přes HDMI-CEC do pohotovosti a obraz je vypnutý.', 'The TV went to standby over HDMI-CEC and the picture is off.')
+      : T('Televize se přes HDMI-CEC zapnula a přepnula na tento vstup.', 'The TV came on over HDMI-CEC and switched to this input.'),
+    none: r.state === 'off' ? T('Vypnutý je signál HDMI: monitor se uspí, televize ukáže „Žádný signál“ a podle svého nastavení se vypne. HDMI-CEC tu není k dispozici (v Dockeru ho obstarává agent CARACAL Fleet).', 'The HDMI signal is off: a monitor sleeps, a TV shows “No signal” and switches off as its settings say. HDMI-CEC is not available here (on Docker the CARACAL Fleet agent does it).') : '',
+    no_tv: T('Televize přes HDMI-CEC neodpovídá: zapněte CEC v jejím nastavení (Anynet+, Bravia Sync, SimpLink, VIERA Link, EasyLink…). Signál HDMI je vypnutý i tak.', 'The TV does not answer over HDMI-CEC: switch CEC on in its settings (Anynet+, Bravia Sync, SimpLink, VIERA Link, EasyLink…). The HDMI signal is switched anyway.'),
+    failed: T('HDMI-CEC selhalo, podrobnosti jsou v logu přehrávače. Signál HDMI je přepnutý i tak.', 'HDMI-CEC failed, see the log of the player. The HDMI signal is switched anyway.'),
+  }[r.cec === 'no_answer' ? 'no_tv' : r.cec] || '';
+  note.hidden = !text;
+  note.textContent = text;
 }
 function liveSelectChanged() {
   const sel = $('#liveSelect');
@@ -459,6 +489,16 @@ async function liveCommand(action, extra = {}) {
 Object.assign(ACT, {
   next: () => liveCommand('next'),
   reloadPage: () => liveCommand('reload'),
+  async screenPower() {
+    const off = S.status && S.status.screen_power === 'off';
+    if (!off && !await confirmBox(T('Obrazovka zhasne a nic se nebude přehrávat, dokud ji znovu nezapnete. Televize s HDMI-CEC přejde do pohotovosti.', 'The screen goes dark and nothing plays until you switch it on again. A TV with HDMI-CEC goes to standby.'), { danger: false, submit: T('Vypnout', 'Switch off'), title: T('Vypnout obrazovku?', 'Switch the screen off?') })) return;
+    try {
+      await api('/api/player/screen', { method: 'PUT', json: { state: off ? 'on' : 'off' } });
+      toast(off ? T('Obrazovka se zapíná', 'The screen comes on') : T('Obrazovka se vypíná', 'The screen goes off'));
+    } catch (e) { fail(e); }
+    setTimeout(pollLive, 300);
+    setTimeout(pollLive, 4000);
+  },
   resume: () => liveCommand('unfreeze'),
   liveShow() { const [t, id] = $('#liveSelect').value.split(':'); return t === 'collection' ? liveCommand('show_collection', { collection_id: Number(id) }) : liveCommand('show', { item_id: Number(id) }); },
   liveFreeze() { const [t, id] = $('#liveSelect').value.split(':'); return t === 'collection' ? liveCommand('freeze_collection', { collection_id: Number(id) }) : liveCommand('freeze', { item_id: Number(id) }); },
@@ -508,6 +548,7 @@ VIEWS.dash = async (root, changed) => {
           <div class="pick"><span class="pick-label">${T('Zobrazit na obrazovce', 'Show on the screen')}</span>
             <div class="pick-row"><select id="liveSelect"></select><button class="btn primary" id="liveShow" data-do="liveShow"></button><button class="btn" id="liveFreeze" data-do="liveFreeze"></button></div>
             <small class="muted" id="liveHint"></small></div>
+          <div class="screen-power"><button class="btn" id="screenPower" data-do="screenPower"></button><small class="muted" id="screenNote" hidden></small></div>
         </div>
       </section>
       <div class="metrics4" id="metrics"></div>

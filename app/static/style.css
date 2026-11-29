@@ -243,6 +243,8 @@ button.tag:hover { background: var(--accent-soft); color: var(--accent); }
 @keyframes channel-line { 0% { opacity: 1; transform: scaleY(.1); } 100% { opacity: 0; transform: scaleY(2.4); } }
 .now-side { display: grid; gap: 16px; min-width: 0; }
 .now-side > .action-group { justify-self: start; }
+.screen-power { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding-top: 14px; border-top: .5px solid var(--line); }
+.screen-power small { flex: 1 1 18em; line-height: 1.4; }
 .now-count { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
 .now-count b { font: 600 30px/1 var(--display); letter-spacing: -.03em; font-variant-numeric: tabular-nums; }
 .action-group { display: inline-flex; flex-wrap: wrap; max-width: 100%; border-radius: var(--r); box-shadow: 0 0 0 .5px var(--line-strong), 0 1px 2px rgb(0 0 0 / .06); }
