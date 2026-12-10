@@ -629,9 +629,17 @@ def run():
      print('Cast started:',cast.get('who') or '?',cast.get('source') or '',flush=True)
      stop_cameras()
      if cur and cur.get('kind') in ('video','camera'):set_page(page,'<body style="margin:0;background:#000"></body>')
+     # the cells of a multi view and the zones are kept above: they go below, so they never cover the cast
+     for i in range(len(cells['pages'])):
+      try:stack_cell(i,False)
+      except Exception:pass
+     for wid in windows('caracal-zone'):wm(wid,'-b','remove,above');wm(wid,'-b','add,below')
     else:
      print('Cast ended, the playlist goes on',flush=True)
-     if cur:show(page,cur);fullscreen()
+     for wid in windows('caracal-zone'):wm(wid,'-b','remove,below')
+     if zones['procs']:watch_zones()
+     # a command that came with the end (an emergency message ends a cast) shows its own item at once
+     if cur and not (cid!=last_cmd and cmd.get('action') in ('show','freeze','show_collection','freeze_collection')):show(page,cur);fullscreen()
    if casting:
     last_cmd=cid   # commands sent during the cast are not replayed afterwards
     beat={'current_id':None,'current_name':'','frozen':False,'collection_frozen':False,'remaining':None,'duration':None}

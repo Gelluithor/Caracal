@@ -2814,9 +2814,12 @@ def _cast():
     return c
 
 
-def _cast_end(reason):
+def _cast_end(reason, session=None):
+    """Ends the cast; with a session only that one (a service never ends a cast someone else started since)."""
     with _CAST_LOCK:
         c = _cast_read()
+        if c and session is not None and not secrets.compare_digest(str(session), str(c.get('session'))):
+            c = None
         if c:
             print('Cast of', c.get('who') or '?', 'ended:', reason, flush=True)
             _cast_write(None)
@@ -2841,9 +2844,10 @@ async def player_cast(req: Request):
     session = str(d.get('session') or '')
     if _takeover():
         raise HTTPException(409, 'An emergency message is on the screen')
-    current = _cast()
+    _cast()   # one whose lease ran out ends first
     now = time.time()
     with _CAST_LOCK:
+        current = _cast_read()   # read again under the lock: two services asking at once do not both get the screen
         if session:
             if not current or not secrets.compare_digest(session, str(current.get('session'))):
                 raise HTTPException(410, 'The cast has ended')
@@ -2866,10 +2870,10 @@ def player_cast_state(req: Request):
 
 
 @app.delete('/api/player/cast')
-def player_cast_end(req: Request):
-    """The service ends its own cast (the person stopped casting)."""
+def player_cast_end(req: Request, session: str = ''):
+    """The service ends its own cast (the person stopped casting): ?session=… ends only that one."""
     _local_only(req)
-    return _cast_end('stopped by the casting service')
+    return _cast_end('stopped by the casting service', session or None)
 
 
 @app.delete('/api/v6/player/cast')

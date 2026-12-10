@@ -33,7 +33,7 @@ Only for processes of the device: from `127.0.0.1` with the header `X-Caracal-Lo
 |---|---|---|
 | `PUT /api/player/cast` | `{"who": "Michal", "source": "moonlight", "lease": 20}` | `200 {"session": "…", "until": …}` · `409` someone else casts (`detail.who`) or an emergency message is on |
 | `PUT /api/player/cast` | `{"session": "…", "lease": 20}` | `200` renewed · `410` the cast was ended (admin UI, Fleet, emergency message, lease ran out): close the receiver |
-| `DELETE /api/player/cast` | | `200 {"ended": true}` |
+| `DELETE /api/player/cast?session=…` | | `200 {"ended": true}`; `ended` is false when that cast had ended already (another one is left alone) |
 | `GET /api/player/cast` | | `{"who", "source", "started", "until"}` or `{}` |
 
 `lease` is in seconds, 5 to 120, 20 when missing. Renew it about every 5 seconds: with a lease of 20 s the
@@ -43,9 +43,11 @@ playlist comes back at most 20 s after the casting computer disappeared.
 
 1. Ask for the screen **before** the receiver draws: `PUT` without a session. On `409` show nothing.
 2. Make the receiver's window fullscreen and keep it above the player:
-   `wmctrl -i -r <window> -b add,fullscreen,above`. The player does not raise its windows during a cast.
+   `wmctrl -i -r <window> -b add,fullscreen,above`. The player does not raise its windows during a cast, and the
+   cells of a multi view and the zones of a screen layout go below.
 3. Renew with the session every ~5 s. On `410` close the receiver at once.
-4. When the receiver ends (the person stopped casting, the connection dropped), close it and `DELETE`.
+4. When the receiver ends (the person stopped casting, the connection dropped), close it and `DELETE` with the
+   session.
 5. If the service itself dies, the lease runs out and CARACAL takes the screen back.
 
 ## A minimal example
@@ -62,5 +64,5 @@ while kill -0 $RECEIVER 2>/dev/null; do
   api -X PUT http://127.0.0.1:8080/api/player/cast -d "{\"session\":\"$SESSION\"}" >/dev/null || kill $RECEIVER
   sleep 5
 done
-api -X DELETE http://127.0.0.1:8080/api/player/cast >/dev/null
+api -X DELETE "http://127.0.0.1:8080/api/player/cast?session=$SESSION" >/dev/null
 ```

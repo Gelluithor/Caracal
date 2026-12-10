@@ -589,9 +589,11 @@ def test_cast(app_mod, client, local, fleet):
     assert TestClient(client.app).delete('/api/v6/player/cast').status_code == 401
     assert client.delete('/api/v6/player/cast').json()['ended'] is True
     assert local.put('/api/player/cast', json={'session': session}).status_code == 410
-    # the service ends its own cast; CARACAL Fleet ends one
-    local.put('/api/player/cast', json={'who': 'A'})
-    assert local.delete('/api/player/cast').json()['ended'] is True
+    # the service ends its own cast, never one started after its own ended; CARACAL Fleet ends one
+    a = local.put('/api/player/cast', json={'who': 'A'}).json()['session']
+    assert local.delete('/api/player/cast', params={'session': 'old'}).json()['ended'] is False
+    assert local.get('/api/player/cast').json()['who'] == 'A'
+    assert local.delete('/api/player/cast', params={'session': a}).json()['ended'] is True
     local.put('/api/player/cast', json={'who': 'B'})
     assert fleet.delete('/api/fleet/v1/player/cast').json()['ended'] is True
     # a lease that ran out
