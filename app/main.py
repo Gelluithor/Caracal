@@ -867,6 +867,7 @@ def player_status(u=Depends(auth)):
     state = _cc2_read()
     state['player_online'] = time.time() - float(state.get('updated') or 0) < 8
     state['screen_power'] = _screen_power()
+    state['cast'] = _cast_public(_cast())
     return state
 
 
@@ -938,7 +939,7 @@ def player_command(req: Request):
     s = _cc2_read()
     return {'command_id': s.get('v6_command_id', 0), 'action': s.get('v6_action', ''), 'item_id': s.get('v6_item_id'),
             'collection_id': s.get('v6_collection_id'), 'extra': s.get('v6_extra'), 'restart_id': s.get('restart_player_request', 0),
-            'screen': _screen_power()}
+            'screen': _screen_power(), 'cast': _cast_public(_cast())}
 
 
 # ------------------------------------------------------------------ the screen on and off
@@ -1099,7 +1100,7 @@ def fleet_snapshot(req:Request):
  return {'api_version':2,'runtime':RUNTIME,'version':_caracal_version(),'requests':requests,'assets':rows(_ASSETS_QUERY),'profiles':rows(_FLEET_PROFILE_COLUMNS+' ORDER BY name COLLATE NOCASE,id'),'player':player,'notifications':_fleet_notifications(),
   'admin':_fleet_admin_state(),'overlay':{'enabled':bool(state.get('overlay_enabled',True)),'size':int(state.get('overlay_size',16))},
   'collections':_fleet_collections(),'screenshot':_shot_info(),'player_settings':_player_settings(),'display':_display_info(),
-  'takeover':_takeover()}
+  'takeover':_takeover(),'cast':_cast_public(_cast())}
 
 @app.post('/api/fleet/v1/control')
 async def fleet_control(req:Request):
@@ -1526,7 +1527,7 @@ async def notify_send(req:Request):
 @app.get('/api/notify/overlay')
 def notify_overlay(req:Request):
  # polled by the overlay about once a second; this is also what moves the queue forward
- _local_only(req);s=_ntf_settings();now=time.time()
+ _local_only(req);s=_ntf_settings();now=time.time();casting=_cast() is not None
  with _NTF_LOCK:
   c=con()
   try:
@@ -1534,7 +1535,8 @@ def notify_overlay(req:Request):
    cur=c.execute('SELECT * FROM notifications WHERE done=0 AND shown_at IS NOT NULL ORDER BY shown_at LIMIT 1').fetchone()
    if cur and now>=cur['shown_at']+cur['duration']:c.execute('UPDATE notifications SET done=1 WHERE id=?',(cur['id'],));cur=None
    if not cur and s['enabled']:
-    cur=c.execute('SELECT * FROM notifications WHERE done=0 AND shown_at IS NULL ORDER BY priority DESC,id LIMIT 1').fetchone()
+    # during a cast only critical notifications come on the screen; the others wait (or expire) in the queue
+    cur=c.execute('SELECT * FROM notifications WHERE done=0 AND shown_at IS NULL'+(" AND level='critical'" if casting else '')+' ORDER BY priority DESC,id LIMIT 1').fetchone()
     if cur:c.execute('UPDATE notifications SET shown_at=? WHERE id=?',(now,cur['id']));cur=dict(cur);cur['shown_at']=now
    waiting=c.execute('SELECT COUNT(*) FROM notifications WHERE done=0 AND shown_at IS NULL').fetchone()[0];c.commit()
   finally:c.close()
@@ -1545,7 +1547,7 @@ def notify_overlay(req:Request):
   except (ValueError,IndexError,KeyError):current['look']={}
   current['sound']=cur['sound']==1 or (cur['sound']!=0 and (cur['priority'] or 1)>=_NTF_SOUNDS[s['sound']])
  return {'enabled':s['enabled'],'position':s['position'],'scale':s['scale'],'volume':s['volume'],'sound_device':s['sound_device'],'sounds':{k:v['sha256'][:16] for k,v in _snd_meta().items()},'style':s['style'],'current':current,'waiting':waiting,
-  'image':(_img_meta().get('sha256') or '')[:16],'screenshot':_shot_pending()}
+  'image':(_img_meta().get('sha256') or '')[:16],'screenshot':_shot_pending(),'cast':casting}
 
 # administration
 @app.get('/api/notify/settings')
@@ -2330,7 +2332,7 @@ async def display_health(req:Request):
  _display['checked']=now
  if not black:_display['black_since']=None;return {'ok':True}
  _display['black_since']=_display['black_since'] or now
- if now-_display['black_since']>=_BLACK_RESTART_AFTER and now-_display['restarted']>=_BLACK_RESTART_EVERY and _current_kind()=='web':
+ if now-_display['black_since']>=_BLACK_RESTART_AFTER and now-_display['restarted']>=_BLACK_RESTART_EVERY and _current_kind()=='web' and not _cast():
   print('The screen has been black for',int(now-_display['black_since']),'s on a website: restarting the player',flush=True)
   _display['restarted']=now;request_player_restart()
  return {'ok':True,'black_since':_display['black_since']}
@@ -2765,6 +2767,124 @@ def player_takeover():
 @app.get('/takeover', response_class=HTMLResponse)
 def takeover_page():
     return FileResponse(STATIC / 'takeover.html', headers={'Cache-Control': 'no-store'})
+
+
+# ------------------------------------------------------------------ casting (someone shows their own screen)
+# A service on this device (for example caracal-cast with Moonlight or an AirPlay receiver) puts its own fullscreen
+# window over the player: someone in the room shows their computer on the TV. The service holds the screen with a
+# lease and renews it every few seconds; the player pauses the playlist (the page stays loaded under the cast) and
+# the countdown bar hides. When the lease runs out (the laptop was closed, the network went down), or the service,
+# the administration or CARACAL Fleet ends the cast, the item on the screen is loaded again and the playlist goes on.
+# An emergency message wins: while one is on, a cast is refused, and a running one ends (its service is told 410
+# at the next renewal and closes its window). A screen switched off comes on for the time of a cast.
+# Kept in a file of its own: the player rewrites the player state every second and would undo a change made between
+# its read and its write.
+_CAST_FILE = DATA / 'cast.json'
+_CAST_LOCK = threading.Lock()
+_CAST_LEASE_MIN, _CAST_LEASE_MAX, _CAST_LEASE_DEFAULT = 5, 120, 20
+
+
+def _cast_read():
+    try:
+        c = json.loads(_CAST_FILE.read_text(encoding='utf-8'))
+    except Exception:
+        return None
+    return c if isinstance(c, dict) and c.get('session') else None
+
+
+def _cast_write(c):
+    if c is None:
+        _CAST_FILE.unlink(missing_ok=True)
+        return
+    tmp = _CAST_FILE.with_suffix('.tmp')
+    tmp.write_text(json.dumps(c, ensure_ascii=False), encoding='utf-8')
+    tmp.replace(_CAST_FILE)
+
+
+def _cast():
+    """The cast on the screen, or None. One whose lease ran out, or that an emergency message ended, ends here."""
+    with _CAST_LOCK:
+        c = _cast_read()
+        if c and time.time() >= float(c.get('until') or 0):
+            print('Cast of', c.get('who') or '?', 'ended: its lease ran out', flush=True)
+            _cast_write(c := None)
+    if c and _takeover():
+        _cast_end('takeover')
+        return None
+    return c
+
+
+def _cast_end(reason, session=None):
+    """Ends the cast; with a session only that one (a service never ends a cast someone else started since)."""
+    with _CAST_LOCK:
+        c = _cast_read()
+        if c and session is not None and not secrets.compare_digest(str(session), str(c.get('session'))):
+            c = None
+        if c:
+            print('Cast of', c.get('who') or '?', 'ended:', reason, flush=True)
+            _cast_write(None)
+    return {'ok': True, 'ended': bool(c)}
+
+
+def _cast_public(c):
+    return {k: c.get(k) for k in ('who', 'source', 'started', 'until')} if c else None
+
+
+@app.put('/api/player/cast')
+async def player_cast(req: Request):
+    """Starts a cast (no session) or renews one (the session it got). Only for services on this device."""
+    _local_only(req)
+    d = await req.json()
+    if not isinstance(d, dict):
+        raise HTTPException(400, 'Expected a JSON object')
+    try:
+        lease = min(_CAST_LEASE_MAX, max(_CAST_LEASE_MIN, int(d.get('lease') or _CAST_LEASE_DEFAULT)))
+    except (TypeError, ValueError):
+        raise HTTPException(400, 'Invalid lease')
+    session = str(d.get('session') or '')
+    if _takeover():
+        raise HTTPException(409, 'An emergency message is on the screen')
+    _cast()   # one whose lease ran out ends first
+    now = time.time()
+    with _CAST_LOCK:
+        current = _cast_read()   # read again under the lock: two services asking at once do not both get the screen
+        if session:
+            if not current or not secrets.compare_digest(session, str(current.get('session'))):
+                raise HTTPException(410, 'The cast has ended')
+            current['until'] = now + lease
+            _cast_write(current)
+            return {'ok': True, 'session': session, 'until': current['until']}
+        if current:
+            raise HTTPException(409, {'busy': True, 'who': current.get('who') or ''})
+        c = {'session': secrets.token_urlsafe(16), 'who': str(d.get('who') or '').strip()[:80],
+             'source': str(d.get('source') or '').strip()[:40], 'started': now, 'until': now + lease}
+        _cast_write(c)
+    print('Cast of', c['who'] or '?', 'started', f"({c['source']})" if c['source'] else '', flush=True)
+    return {'ok': True, 'session': c['session'], 'until': c['until']}
+
+
+@app.get('/api/player/cast')
+def player_cast_state(req: Request):
+    _local_only(req)
+    return _cast_public(_cast()) or {}
+
+
+@app.delete('/api/player/cast')
+def player_cast_end(req: Request, session: str = ''):
+    """The service ends its own cast (the person stopped casting): ?session=… ends only that one."""
+    _local_only(req)
+    return _cast_end('stopped by the casting service', session or None)
+
+
+@app.delete('/api/v6/player/cast')
+def admin_cast_end(u=Depends(auth)):
+    return _cast_end('ended from the administration')
+
+
+@app.delete('/api/fleet/v1/player/cast')
+def fleet_cast_end(req: Request):
+    _fleet_auth(req)
+    return _cast_end('ended from CARACAL Fleet')
 
 
 # ------------------------------------------------------------------ widgets: clock, weather, news, table, text

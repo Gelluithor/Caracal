@@ -386,6 +386,7 @@ const live = { timer: null, lastId: null, overlay: null };
 
 function liveLabel(s) {
   if (!s || !s.player_online) return ['bad', T('Přehrávač offline', 'Player offline')];
+  if (s.cast) return ['frozen', T('Promítá se', 'Casting')];
   if (s.screen_power === 'off') return ['frozen', T('Obrazovka vypnutá', 'Screen off')];
   if (s.collection_frozen) return ['frozen', T('Kolekce zamražena', 'Collection frozen')];
   if (s.frozen) return ['frozen', T('Zamraženo', 'Frozen')];
@@ -431,17 +432,21 @@ function drawLive() {
   $('.prog i', scr).style.width = p + '%';
   if (live.lastId !== null && id !== live.lastId) { scr.classList.remove('switched'); void scr.offsetWidth; scr.classList.add('switched'); }
   live.lastId = id;
-  const frozen = s && (s.frozen || s.collection_frozen), off = s && s.screen_power === 'off';
+  const cast = s && s.player_online && s.cast, frozen = s && (s.frozen || s.collection_frozen), off = s && !cast && s.screen_power === 'off';
+  if (cast) $('.screen-name', scr).textContent = cast.who ? T(`Promítá: ${cast.who}`, `Casting: ${cast.who}`) : T('Někdo promítá svou obrazovku', 'Someone is casting their screen');
+  if (cast) $('.screen-sub', scr).textContent = T('Playlist čeká a po skončení promítání pokračuje', 'The playlist waits and goes on when the cast ends');
+  const castEnd = $('#castEnd'); if (castEnd) castEnd.hidden = !cast;
   if (off) $('.screen-name', scr).textContent = T('Obrazovka je vypnutá', 'The screen is off');
   if (off) $('.screen-sub', scr).textContent = T('Nic se nepřehrává, dokud ji nezapnete', 'Nothing plays until you switch it on');
-  $('#nowCount').textContent = !s || !s.player_online ? '—' : off ? '—' : frozen ? T('Zamraženo', 'Frozen') : s.remaining == null ? '—' : `${s.remaining} s`;
-  $('#nowCountLabel').textContent = !s || !s.player_online ? T('Přehrávač neodpovídá', 'The player does not answer') : off ? T('obrazovka vypnutá', 'screen off') : frozen ? T('až do odmrazení', 'until resumed') : T('do další položky', 'to the next item');
-  $('#liveResume').hidden = !frozen || off;
-  if (off) $('.prog i', scr).style.width = '0%';
-  // while the screen is off the player takes no commands: the controls wait
+  $('#nowCount').textContent = !s || !s.player_online ? '—' : off || cast ? '—' : frozen ? T('Zamraženo', 'Frozen') : s.remaining == null ? '—' : `${s.remaining} s`;
+  $('#nowCountLabel').textContent = !s || !s.player_online ? T('Přehrávač neodpovídá', 'The player does not answer') : cast ? T('promítání', 'casting') : off ? T('obrazovka vypnutá', 'screen off') : frozen ? T('až do odmrazení', 'until resumed') : T('do další položky', 'to the next item');
+  $('#liveResume').hidden = !frozen || off || !!cast;
+  if (off || cast) $('.prog i', scr).style.width = '0%';
+  // while the screen is off or someone casts, the player takes no commands: the controls wait
   document.querySelectorAll('.now-side [data-do="next"], .now-side [data-do="reloadPage"], #liveShow, #liveFreeze, #liveSelect').forEach(x => {
-    x.disabled = !!off;
-    if (off) x.title = T('Obrazovka je vypnutá', 'The screen is off');
+    x.disabled = !!(off || cast);
+    if (cast) x.title = T('Na obrazovce se promítá', 'Someone is casting to the screen');
+    else if (off) x.title = T('Obrazovka je vypnutá', 'The screen is off');
     else if (x.dataset.do === 'reloadPage') x.title = T('Načte položku na obrazovce znovu, její čas běží dál', 'Loads the item on the screen again, its time goes on');
     else x.removeAttribute('title');
   });
@@ -489,6 +494,15 @@ async function liveCommand(action, extra = {}) {
 Object.assign(ACT, {
   next: () => liveCommand('next'),
   reloadPage: () => liveCommand('reload'),
+  async castEnd() {
+    const who = S.status && S.status.cast && S.status.cast.who;
+    if (!await confirmBox(who ? T(`Promítání uživatele ${who} skončí a obrazovka se vrátí k playlistu.`, `The cast of ${who} ends and the screen goes back to the playlist.`) : T('Promítání skončí a obrazovka se vrátí k playlistu.', 'The cast ends and the screen goes back to the playlist.'), { danger: true, submit: T('Ukončit', 'End'), title: T('Ukončit promítání?', 'End the cast?') })) return;
+    try {
+      await api('/api/v6/player/cast', { method: 'DELETE' });
+      toast(T('Promítání končí', 'The cast ends'));
+    } catch (e) { fail(e); }
+    setTimeout(pollLive, 300);
+  },
   async screenPower() {
     const off = S.status && S.status.screen_power === 'off';
     if (!off && !await confirmBox(T('Obrazovka zhasne a nic se nebude přehrávat, dokud ji znovu nezapnete. Televize s HDMI-CEC přejde do pohotovosti.', 'The screen goes dark and nothing plays until you switch it on again. A TV with HDMI-CEC goes to standby.'), { danger: false, submit: T('Vypnout', 'Switch off'), title: T('Vypnout obrazovku?', 'Switch the screen off?') })) return;
@@ -548,7 +562,7 @@ VIEWS.dash = async (root, changed) => {
           <div class="pick"><span class="pick-label">${T('Zobrazit na obrazovce', 'Show on the screen')}</span>
             <div class="pick-row"><select id="liveSelect"></select><button class="btn primary" id="liveShow" data-do="liveShow"></button><button class="btn" id="liveFreeze" data-do="liveFreeze"></button></div>
             <small class="muted" id="liveHint"></small></div>
-          <div class="screen-power"><button class="btn" id="screenPower" data-do="screenPower"></button><small class="muted" id="screenNote" hidden></small></div>
+          <div class="screen-power"><button class="btn" id="castEnd" data-do="castEnd" hidden>${icon('x')}<span>${T('Ukončit promítání', 'End the cast')}</span></button><button class="btn" id="screenPower" data-do="screenPower"></button><small class="muted" id="screenNote" hidden></small></div>
         </div>
       </section>
       <div class="metrics4" id="metrics"></div>

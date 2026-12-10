@@ -71,6 +71,10 @@ on the system with the classic installation). Logins of websites are stored encr
   over HDMI-CEC where it has it, the HDMI signal goes off, and nothing plays until the screen is on again; the
   overview says what the TV answered (or how to switch CEC on in the TV's settings)
 
+- **Casting:** someone shows their own screen on the TV through a casting service on the device (Moonlight, an
+  AirPlay receiver); the playlist waits under it and goes on by itself when the cast ends or the computer goes away
+  (see [docs/CAST.md](docs/CAST.md))
+
 ### Control it live
 
 - **Show or freeze** an item or a whole collection, skip to the next item, resume, or reload the page on the screen

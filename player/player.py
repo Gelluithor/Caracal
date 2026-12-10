@@ -588,7 +588,7 @@ def run():
   if want:
    try:open_cells(ctx,min(want,4),MAIN or (0,0)+(w,h))
    except Exception as e:print('cells',e,flush=True)
-  idx=resume_index;cur=None;mode='normal';collection_id=None;collection_index=0;remaining=0;duration=0;last_cmd=-1;last_fs=0;restart_id=None;items=[];items_at=0;adjust_until=0;scroll_cell=0;screen_on=True;screen={};screen_check=0;takeover=False
+  idx=resume_index;cur=None;mode='normal';collection_id=None;collection_index=0;remaining=0;duration=0;last_cmd=-1;last_fs=0;restart_id=None;items=[];items_at=0;adjust_until=0;scroll_cell=0;screen_on=True;screen={};screen_check=0;takeover=False;casting=False
   while True:
    # the playlist changes rarely: every 5 s (and right after a command); commands are checked every second
    if time.time()-items_at>=5:
@@ -603,8 +603,9 @@ def run():
    if restart_id is None:restart_id=cmd.get('restart_id',0)
    elif cmd.get('restart_id',restart_id)!=restart_id:print('PLAYER RESTART REQUESTED',flush=True);raise SystemExit(0)
    # the screen off: nothing plays (no video or camera wakes it up) until it is on again; an emergency message
-   # switches it on for its time
-   want=cmd.get('screen')!='off' or takeover
+   # and a cast switch it on for their time
+   cast=cmd.get('cast') or None
+   want=cmd.get('screen')!='off' or takeover or bool(cast)
    if want!=screen_on:
     screen_on=want
     if not want:stop_cameras();set_page(page,'<body style="margin:0;background:#000"></body>');show_main()
@@ -618,6 +619,32 @@ def run():
      screen_check=time.time()
      if picture_state()=='on':xset('dpms','force','off')
     post('/api/v2/player/heartbeat',{'current_id':None,'current_name':'','frozen':False,'collection_frozen':False,'remaining':None,'duration':None,'screen':screen});time.sleep(1);continue
+   # a cast (someone shows their own screen, see /api/player/cast in the app): the casting service's window covers
+   # the player, which waits with the page loaded below it. Cameras and videos stop, so the decoder is free for the
+   # cast; the window manager is left alone, so the player never comes above the cast. Afterwards the item on the
+   # screen is loaded again and its time goes on.
+   if bool(cast)!=casting:
+    casting=bool(cast)
+    if casting:
+     print('Cast started:',cast.get('who') or '?',cast.get('source') or '',flush=True)
+     stop_cameras()
+     if cur and cur.get('kind') in ('video','camera'):set_page(page,'<body style="margin:0;background:#000"></body>')
+     # the cells of a multi view and the zones are kept above: they go below, so they never cover the cast
+     for i in range(len(cells['pages'])):
+      try:stack_cell(i,False)
+      except Exception:pass
+     for wid in windows('caracal-zone'):wm(wid,'-b','remove,above');wm(wid,'-b','add,below')
+    else:
+     print('Cast ended, the playlist goes on',flush=True)
+     for wid in windows('caracal-zone'):wm(wid,'-b','remove,below')
+     if zones['procs']:watch_zones()
+     # a command that came with the end (an emergency message ends a cast) shows its own item at once
+     if cur and not (cid!=last_cmd and cmd.get('action') in ('show','freeze','show_collection','freeze_collection')):show(page,cur);fullscreen()
+   if casting:
+    last_cmd=cid   # commands sent during the cast are not replayed afterwards
+    beat={'current_id':None,'current_name':'','frozen':False,'collection_frozen':False,'remaining':None,'duration':None}
+    if screen:beat['screen']=screen
+    post('/api/v2/player/heartbeat',beat);time.sleep(1);continue
    if cid!=last_cmd:
     if last_cmd!=-1:items=get('/api/player/playlist-expanded',items) or [];items_at=time.time()
     last_cmd=cid;action=cmd.get('action');item_id=cmd.get('item_id');requested_collection=cmd.get('collection_id')

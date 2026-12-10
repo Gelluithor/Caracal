@@ -454,7 +454,9 @@ def tick():
  d=read_state();enabled=bool(d.get('overlay_enabled',True));online=time.time()-float(d.get('updated') or 0)<8
  try:height=max(2,min(160,int(d.get('overlay_size',8))))
  except Exception:height=8
- if not enabled or not online:
+ # during a cast the countdown bar steps aside (the app holds back all but critical notifications)
+ casting=bool(notify_data.get('cast'))
+ if not enabled or not online or casting:
   if root.state()!='withdrawn':root.withdraw()
   last_remaining=None;last_duration=None;last_state_update=now
  else:
@@ -484,7 +486,7 @@ def tick():
    fill=max(2,int(width*smoothed_progress))
   if fill!=bar_fill_width:canvas.coords(bar_fill,0,0,fill,height);bar_fill_width=fill
   raise_window()
- try:notify_tick(now,height if enabled and online else 0)
+ try:notify_tick(now,height if enabled and online and not casting else 0)
  except Exception as error:print('notification overlay error',error,flush=True)
  root.after(FRAME_MS,tick)
 root.after(FRAME_MS,tick);root.mainloop()

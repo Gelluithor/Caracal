@@ -557,3 +557,57 @@ def test_screen_power(client, local, fleet):
     assert fleet.put('/api/fleet/v1/player/screen', json={'state': 'on'}).json()['state'] == 'on'
     assert local.get('/api/v6/player/command').json()['screen'] == 'on'
     assert TestClient(client.app).put('/api/player/screen', json={'state': 'off'}).status_code == 401   # not signed in
+
+
+def test_cast(app_mod, client, local, fleet):
+    """A cast holds the screen with a lease: renewed by its session, ended by the service, the administration,
+    CARACAL Fleet, an emergency message or a lease that ran out. Only critical notifications come on the screen."""
+    import time
+    assert TestClient(client.app).put('/api/player/cast', json={}).status_code == 403   # not from this device
+    assert local.get('/api/player/cast').json() == {}
+    assert local.get('/api/v6/player/command').json()['cast'] is None
+    r = local.put('/api/player/cast', json={'who': 'Michal', 'source': 'moonlight', 'lease': 9999}).json()
+    session = r['session']
+    assert r['until'] - time.time() <= 121   # the lease is capped
+    assert local.get('/api/v6/player/command').json()['cast']['who'] == 'Michal'
+    assert 'session' not in local.get('/api/player/cast').json()
+    assert client.get('/api/v2/player/status').json()['cast']['source'] == 'moonlight'
+    assert fleet.get('/api/fleet/v1/snapshot').json()['cast']['who'] == 'Michal'
+    # someone else is refused while it runs; the session renews it
+    busy = local.put('/api/player/cast', json={'who': 'Eva'})
+    assert busy.status_code == 409 and busy.json()['detail']['who'] == 'Michal'
+    assert local.put('/api/player/cast', json={'session': session, 'lease': 10}).status_code == 200
+    assert local.put('/api/player/cast', json={'session': 'wrong'}).status_code == 410
+    # only critical notifications during a cast
+    client.post('/api/notify/clear', json={})
+    token = client.post('/api/notify/tokens', json={'name': 'cast-test'}).json()['token']
+    for level in ('info', 'critical'):
+        assert client.post('/api/notify/v1', json={'title': level, 'level': level}, headers={'Authorization': f'Bearer {token}'}).status_code in (200, 202)
+    shown = local.get('/api/notify/overlay').json()
+    assert shown['cast'] is True and shown['current']['level'] == 'critical'
+    # the administration ends it: the service learns it at its next renewal
+    assert TestClient(client.app).delete('/api/v6/player/cast').status_code == 401
+    assert client.delete('/api/v6/player/cast').json()['ended'] is True
+    assert local.put('/api/player/cast', json={'session': session}).status_code == 410
+    # the service ends its own cast, never one started after its own ended; CARACAL Fleet ends one
+    a = local.put('/api/player/cast', json={'who': 'A'}).json()['session']
+    assert local.delete('/api/player/cast', params={'session': 'old'}).json()['ended'] is False
+    assert local.get('/api/player/cast').json()['who'] == 'A'
+    assert local.delete('/api/player/cast', params={'session': a}).json()['ended'] is True
+    local.put('/api/player/cast', json={'who': 'B'})
+    assert fleet.delete('/api/fleet/v1/player/cast').json()['ended'] is True
+    # a lease that ran out
+    s2 = local.put('/api/player/cast', json={'who': 'C', 'lease': 5}).json()['session']
+    c = json.loads(app_mod._CAST_FILE.read_text())
+    c['until'] = time.time() - 1
+    app_mod._CAST_FILE.write_text(json.dumps(c))
+    assert local.get('/api/v6/player/command').json()['cast'] is None
+    assert local.put('/api/player/cast', json={'session': s2}).status_code == 410
+    # an emergency message wins over a cast and refuses new ones
+    local.put('/api/player/cast', json={'who': 'D'})
+    fleet.post('/api/fleet/v1/takeover', json={'title': 'Evakuace'})
+    assert local.get('/api/v6/player/command').json()['cast'] is None
+    assert local.put('/api/player/cast', json={'who': 'E'}).status_code == 409
+    fleet.delete('/api/fleet/v1/takeover')
+    assert local.put('/api/player/cast', json={'who': 'F'}).status_code == 200
+    local.delete('/api/player/cast')
