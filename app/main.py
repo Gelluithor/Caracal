@@ -1261,7 +1261,8 @@ _NTF_CRITICAL={'critical','crit','error','err','fatal','emergency','alert','disa
 _NTF_WARNING={'warning','warn','average','degraded','major','4'}
 _NTF_SUCCESS={'success','ok','resolved','up','good','recovered'}
 _NTF_POSITIONS=('top-right','top-left','top','bottom-right','bottom-left','bottom','center')
-_NTF_DEFAULTS={'enabled':'1','position':'top-right','duration':'8','max_queue':'20','scale':'100','sound':'off','volume':'70','sound_device':'','history_max':'500','history_days':'7','style':''}
+_NTF_DEFAULTS={'enabled':'1','position':'top-right','duration':'8','max_queue':'20','scale':'100','sound':'off','volume':'70','sound_device':'','history_max':'500','history_days':'7','style':'','cast':'critical'}
+_NTF_CAST=('none','critical','all')   # which notifications come on the screen during a cast
 # The look of notifications on the screen, drawn by the overlay with Tk: colours, an icon per level, the shape (a stripe,
 # a solid colour or a border), the font, the width (100 = a banner across the screen), opacity, what is shown and the
 # animation. Edited visually in the admin UI (and in CARACAL Fleet) by static/notify-style.js.
@@ -1339,7 +1340,7 @@ c.commit();c.close()
 def _ntf_hash(token):return hashlib.sha256(token.encode()).hexdigest()
 def _ntf_settings():
  s=dict(_NTF_DEFAULTS);s.update({r['key']:r['value'] for r in rows('SELECT key,value FROM notify_settings')})
- return {'enabled':s['enabled']=='1','position':s['position'] if s['position'] in _NTF_POSITIONS else 'top-right','duration':int(s['duration']),'max_queue':int(s['max_queue']),'scale':int(s['scale']),'sound':s['sound'] if s['sound'] in _NTF_SOUNDS else 'off','volume':int(s['volume']),'sound_device':s['sound_device'],'history_max':int(s['history_max']),'history_days':int(s['history_days']),'style':_ntf_style_stored(s['style'])}
+ return {'enabled':s['enabled']=='1','position':s['position'] if s['position'] in _NTF_POSITIONS else 'top-right','duration':int(s['duration']),'max_queue':int(s['max_queue']),'scale':int(s['scale']),'sound':s['sound'] if s['sound'] in _NTF_SOUNDS else 'off','volume':int(s['volume']),'sound_device':s['sound_device'],'history_max':int(s['history_max']),'history_days':int(s['history_days']),'style':_ntf_style_stored(s['style']),'cast':s['cast'] if s['cast'] in _NTF_CAST else 'critical'}
 def _ntf_text(value,limit):
  text=re.sub(r'[\x00-\x08\x0b-\x1f\x7f]','',str(value if value is not None else '')).strip()
  text=re.sub(r'\n{3,}','\n\n',text)
@@ -1535,13 +1536,15 @@ def notify_overlay(req:Request):
    cur=c.execute('SELECT * FROM notifications WHERE done=0 AND shown_at IS NOT NULL ORDER BY shown_at LIMIT 1').fetchone()
    if cur and now>=cur['shown_at']+cur['duration']:c.execute('UPDATE notifications SET done=1 WHERE id=?',(cur['id'],));cur=None
    if not cur and s['enabled']:
-    # during a cast only critical notifications come on the screen; the others wait (or expire) in the queue
-    cur=c.execute('SELECT * FROM notifications WHERE done=0 AND shown_at IS NULL'+(" AND level='critical'" if casting else '')+' ORDER BY priority DESC,id LIMIT 1').fetchone()
+    # during a cast only the notifications the settings allow (by default critical ones) come on the screen;
+    # the others wait (or expire) in the queue
+    only={'none':' AND 0','critical':" AND level='critical'",'all':''}[s['cast']] if casting else ''
+    cur=c.execute('SELECT * FROM notifications WHERE done=0 AND shown_at IS NULL'+only+' ORDER BY priority DESC,id LIMIT 1').fetchone()
     if cur:c.execute('UPDATE notifications SET shown_at=? WHERE id=?',(now,cur['id']));cur=dict(cur);cur['shown_at']=now
    waiting=c.execute('SELECT COUNT(*) FROM notifications WHERE done=0 AND shown_at IS NULL').fetchone()[0];c.commit()
   finally:c.close()
  current=None
- if cur and s['enabled']:
+ if cur and s['enabled'] and not (casting and s['cast']=='none'):   # one already on the screen goes when a cast starts
   current={k:cur[k] for k in ('id','title','message','level','source','duration')};current['remaining']=max(0.0,cur['shown_at']+cur['duration']-now)
   try:current['look']=json.loads(cur['look']) if cur['look'] else {}
   except (ValueError,IndexError,KeyError):current['look']={}
@@ -1563,6 +1566,7 @@ def _ntf_save_settings(d,req,actor):
   s['duration']=int(d.get('duration',s['duration']));s['max_queue']=int(d.get('max_queue',s['max_queue']));s['scale']=int(d.get('scale',s['scale']))
   s['sound']=str(d.get('sound',s['sound']));s['volume']=int(d.get('volume',s['volume']));s['sound_device']=str(d.get('sound_device',s['sound_device']) or '').strip()
   s['history_max']=int(d.get('history_max',s['history_max']));s['history_days']=int(d.get('history_days',s['history_days']))
+  s['cast']=str(d.get('cast',s['cast']))
  except (TypeError,ValueError):raise HTTPException(400,'Neplatné nastavení')
  if 'style' in d:
   try:s['style']=_ntf_style(d['style'],s['style'])
@@ -1572,6 +1576,7 @@ def _ntf_save_settings(d,req,actor):
  if not 1<=s['max_queue']<=200:raise HTTPException(400,'Fronta musí mít 1 až 200 míst')
  if not 50<=s['scale']<=300:raise HTTPException(400,'Velikost musí být 50 až 300 %')
  if s['sound'] not in _NTF_SOUNDS:raise HTTPException(400,'Neplatné nastavení zvuku')
+ if s['cast'] not in _NTF_CAST:raise HTTPException(400,'Neplatné nastavení oznámení během promítání')
  if not 0<=s['volume']<=100:raise HTTPException(400,'Hlasitost musí být 0 až 100 %')
  # ALSA device name passed to aplay -D, e.g. default, hdmi:CARD=vc4hdmi0,DEV=0, plughw:1,0
  if not re.fullmatch(r'[A-Za-z0-9:=,._-]{0,100}',s['sound_device']):raise HTTPException(400,'Neplatný název zvukového zařízení')

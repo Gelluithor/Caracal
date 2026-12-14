@@ -28,6 +28,11 @@ notification API with one token for many screens. Fleet uses the node's Fleet AP
   default, HTTP 429 above it).
 - Waiting notifications expire: `info`/`success` after 15 minutes, `warning` after 30, `critical` after 60.
 - History and audit log are limited, see [History and audit log](#history-and-audit-log).
+- During a cast (someone shows their own screen on the TV, see [CAST.md](CAST.md)) only `critical` notifications come
+  on the screen by default; the others wait in the queue (or expire). **Notifications → Settings → During a cast show**
+  changes it: *critical only* (default), *none* (nothing above the cast, also the one on the screen goes when a cast
+  starts; useful when an integration sends every new ticket as `critical`) or *all*. `cast` in
+  `GET/PUT /api/notify/settings` and `PUT /api/fleet/v1/notify/settings`: `critical`, `none` or `all`.
 - A large alert group (more than 5 alerts in one webhook) becomes a single notification.
 
 ## History and audit log
