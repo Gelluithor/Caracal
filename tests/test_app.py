@@ -561,7 +561,8 @@ def test_screen_power(client, local, fleet):
 
 def test_cast(app_mod, client, local, fleet):
     """A cast holds the screen with a lease: renewed by its session, ended by the service, the administration,
-    CARACAL Fleet, an emergency message or a lease that ran out. Only critical notifications come on the screen."""
+    CARACAL Fleet, an emergency message or a lease that ran out. Only critical notifications come on the screen
+    (or none, or all: the notification settings)."""
     import time
     assert TestClient(client.app).put('/api/player/cast', json={}).status_code == 403   # not from this device
     assert local.get('/api/player/cast').json() == {}
@@ -585,6 +586,21 @@ def test_cast(app_mod, client, local, fleet):
         assert client.post('/api/notify/v1', json={'title': level, 'level': level}, headers={'Authorization': f'Bearer {token}'}).status_code in (200, 202)
     shown = local.get('/api/notify/overlay').json()
     assert shown['cast'] is True and shown['current']['level'] == 'critical'
+    # the settings can hide all of them during a cast (even critical ones, e.g. sent for every new ticket)...
+    assert client.put('/api/notify/settings', json={'cast': 'bad'}).status_code == 400
+    assert client.put('/api/notify/settings', json={'cast': 'none'}).status_code == 200
+    assert client.get('/api/notify/settings').json()['cast'] == 'none'
+    assert local.get('/api/notify/overlay').json()['current'] is None   # the one on the screen goes too
+    client.post('/api/notify/clear', json={})
+    assert client.post('/api/notify/v1', json={'title': 'ticket', 'level': 'critical'}, headers={'Authorization': f'Bearer {token}'}).status_code in (200, 202)
+    shown = local.get('/api/notify/overlay').json()
+    assert shown['current'] is None and shown['waiting'] == 1   # it waits for the end of the cast
+    # ...or show all of them
+    client.put('/api/notify/settings', json={'cast': 'all'})
+    client.post('/api/notify/clear', json={})
+    client.post('/api/notify/v1', json={'title': 'info', 'level': 'info'}, headers={'Authorization': f'Bearer {token}'})
+    assert local.get('/api/notify/overlay').json()['current']['level'] == 'info'
+    client.put('/api/notify/settings', json={'cast': 'critical'})
     # the administration ends it: the service learns it at its next renewal
     assert TestClient(client.app).delete('/api/v6/player/cast').status_code == 401
     assert client.delete('/api/v6/player/cast').json()['ended'] is True

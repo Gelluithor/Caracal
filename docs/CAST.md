@@ -16,7 +16,7 @@ lease.
 | Playlist | paused, commands from the admin UI and Fleet wait | the item that was on the screen is loaded again, its time goes on |
 | Page | stays loaded under the cast; videos and cameras stop, so the video decoder is free | |
 | Countdown bar | hidden | back |
-| Notifications | only `critical` ones come on the screen, the others wait in the queue (or expire) | the queue goes on |
+| Notifications | only `critical` ones come on the screen, the others wait in the queue (or expire); the setting *During a cast show* (`cast`: `critical`, `none`, `all`) changes it | the queue goes on |
 | Screen switched off | comes on for the time of the cast | off again |
 | Black screen watch | never restarts the player | as before |
 | Emergency message (Fleet takeover) | ends the cast; new casts are refused while it is on | |

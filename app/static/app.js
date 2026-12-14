@@ -1342,6 +1342,7 @@ Object.assign(ACT, {
 const LEVELS = [['info', 'Info', 'Info', 'info', 'info'], ['success', 'OK', 'OK', 'ok', 'check'], ['warning', 'Varování', 'Warning', 'warn', 'warn'], ['critical', 'Kritické', 'Critical', 'bad', 'warn']];
 const level = l => LEVELS.find(x => x[0] === l) || LEVELS[0];
 const POSITIONS = [['top-right', 'Vpravo nahoře', 'Top right'], ['top', 'Nahoře uprostřed', 'Top centre'], ['top-left', 'Vlevo nahoře', 'Top left'], ['bottom-right', 'Vpravo dole', 'Bottom right'], ['bottom', 'Dole uprostřed', 'Bottom centre'], ['bottom-left', 'Vlevo dole', 'Bottom left'], ['center', 'Uprostřed', 'Centre']];
+const CAST_NTF = [['critical', 'Jen kritická', 'Critical only'], ['none', 'Žádná', 'None'], ['all', 'Všechna', 'All']];
 const SOUNDS = [['off', 'Jen když si o zvuk řekne oznámení', 'Only when a notification asks'], ['critical', 'Jen kritická', 'Critical only'], ['warning', 'Varování a kritická', 'Warning and critical'], ['all', 'Všechna oznámení', 'All notifications']];
 const STATES = { 1: ['Zobrazeno', 'Shown'], 2: ['Zahozeno / vypršelo', 'Dropped / expired'], 3: ['Odebráno', 'Removed'] };
 const endpoint = () => location.origin + '/api/notify/v1';
@@ -1480,6 +1481,7 @@ async function settingsTab(body) {
         <label>${T('Hlasitost (%)', 'Volume (%)')}${num('volume', 0, 100, 10)}</label><label>${T('Nejvíc ve frontě', 'At most waiting')}${num('max_queue', 1, 200)}</label></div>
       <div class="row3"><label>${T('Historie: záznamů', 'History: entries')}${num('history_max', 50, 5000, 50)}</label><label>${T('Historie: dní', 'History: days')}${num('history_days', 1, 90)}</label>
         <label>${T('Zvukový výstup (ALSA)', 'Sound output (ALSA)')}<input name="sound_device" value="${esc(s.sound_device || '')}" placeholder="${T('prázdné = výchozí', 'empty = default')}"></label></div>
+      <div class="row3"><label>${T('Během promítání (cast) ukazovat', 'During a cast show')}<select name="cast">${opts(CAST_NTF, s.cast || 'critical')}</select></label></div>
       <p class="hint">${T('Kritická oznámení zůstávají nejméně 15 s. Zvuk hraje zařízení přes HDMI nebo zvukový výstup, pro každou úroveň jinou znělkou; hlasitost 0 % obrazovku ztlumí. Plná fronta zahodí nejstarší méně důležité oznámení, oznámení se stejným klíčem (key) se nahrazují.', 'Critical notifications stay at least 15 s. The device plays the sound through HDMI or its audio output, with a different chime per level; volume 0 % mutes the screen. A full queue drops the oldest less important notification; notifications with the same key replace each other.')}</p>
       <div class="form-actions"><button class="btn primary">${T('Uložit nastavení', 'Save settings')}</button></div></form></section>
     <section class="card flush"><div class="toolbar"><h2 class="grow">${icon('sound')}${T('Vlastní zvuky', 'Custom sounds')}</h2></div>
@@ -1492,7 +1494,7 @@ async function settingsTab(body) {
     const f = new FormData(e.target), btn = $('button.primary', e.target);
     btn.classList.add('busy');
     try {
-      const body = { enabled: !!f.get('enabled'), position: f.get('position'), sound: f.get('sound'), sound_device: f.get('sound_device').trim() };
+      const body = { enabled: !!f.get('enabled'), position: f.get('position'), sound: f.get('sound'), cast: f.get('cast'), sound_device: f.get('sound_device').trim() };
       for (const k of ['duration', 'scale', 'volume', 'max_queue', 'history_max', 'history_days']) body[k] = Number(f.get(k));
       await api('/api/notify/settings', { method: 'PUT', json: body });
       toast(T('Nastavení oznámení uloženo', 'Notification settings saved'));
