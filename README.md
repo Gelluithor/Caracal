@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  <a href="https://gelluithor.github.io/caracal/">Website</a> ·
+  <a href="https://gelluithor.dev/caracal/">Website</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#small-boards-raspberry-pi-4-with-1-gb">Small boards</a> ·
   <a href="docs/NOTIFICATIONS.md">Notifications</a> ·
@@ -170,3 +170,11 @@ CARACAL Fleet reads the available versions from the registry.
 
 Nodes with the classic installation can also be updated from Fleet with a source archive of this repository
 (*Download ZIP*), or converted to Docker.
+
+## Support
+
+CARACAL is free. If it is useful to you, you can support its development with Bitcoin:
+
+```text
+bc1qz9mavyjmezm4ea58qvsqgsz64d0f86x980cx2x
+```
