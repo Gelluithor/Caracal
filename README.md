@@ -16,6 +16,7 @@
   <a href="https://github.com/users/Gelluithor/packages/container/package/caracal-node"><img src="https://img.shields.io/badge/docker-ghcr.io%2Fgelluithor%2Fcaracal--node-2496ed?logo=docker&logoColor=white" alt="Docker image"></a>
   <img src="https://img.shields.io/badge/Raspberry%20Pi%204%2F5%20%C2%B7%20PC-supported-555?logo=raspberrypi&logoColor=white" alt="Raspberry Pi 4/5 and PCs">
   <a href="LICENSE"><img src="https://img.shields.io/github/license/Gelluithor/Caracal?color=555" alt="License"></a>
+  <a href="#support"><img src="https://img.shields.io/badge/support-Bitcoin-f7931a?logo=bitcoin&logoColor=white" alt="Support with Bitcoin"></a>
 </p>
 
 <p align="center">
@@ -173,7 +174,7 @@ Nodes with the classic installation can also be updated from Fleet with a source
 
 ## Support
 
-CARACAL is free. If it is useful to you, you can support its development with Bitcoin:
+<img src="https://gelluithor.dev/assets/bitcoin.svg" alt="" width="20" height="20" align="top"> CARACAL is free. If it is useful to you, you can support its development with Bitcoin:
 
 ```text
 bc1qz9mavyjmezm4ea58qvsqgsz64d0f86x980cx2x
