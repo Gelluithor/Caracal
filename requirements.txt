@@ -9,6 +9,10 @@ psutil==7.2.2
 requests==2.34.2
 playwright==1.64.1
 segno==1.6.6
+fido2==2.3.0
+tzdata==2026.5
+# notifications read aloud with a natural voice (the voices are downloaded in the administration)
+piper-tts==1.9.2
 # lower bounds for dependencies of the packages above, so an older version with a known vulnerability is never picked
 starlette>=1.3.1
 anyio>=4.14.2

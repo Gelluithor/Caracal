@@ -3,7 +3,7 @@
 # Debian or Ubuntu (arm64, amd64).
 #
 #   curl -fsSL https://raw.githubusercontent.com/Gelluithor/Caracal/main/docker/install.sh | sudo bash
-#   curl -fsSL https://raw.githubusercontent.com/Gelluithor/Caracal/main/docker/install.sh | sudo bash -s -- --version 2026.10.25
+#   curl -fsSL https://raw.githubusercontent.com/Gelluithor/Caracal/main/docker/install.sh | sudo bash -s -- --version 5.0.0
 #
 # Options: --version VERSION (default latest), --image IMAGE (default ghcr.io/gelluithor/caracal-node),
 # --docker-pool RANGE (Docker's networks out of 172.16.0.0/12), --reinstall [--wipe-data].

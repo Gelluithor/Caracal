@@ -1,6 +1,6 @@
 # Builds the CARACAL node image for Raspberry Pi (arm64) and PCs (amd64) and publishes it to GHCR.
 #   push to main          -> ghcr.io/<owner>/caracal-node:edge
-#   tag v2026.10.06 etc.  -> ghcr.io/<owner>/caracal-node:2026.10.06 and :latest, GitHub Release
+#   tag v5.0.0 etc.       -> ghcr.io/<owner>/caracal-node:5.0.0 and :latest, GitHub Release
 name: docker-image
 
 on:
@@ -19,7 +19,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
-        with: {python-version: '3.11'}
+        with: {python-version: '3.13'}
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq espeak-ng   # the basic voice
       - run: pip install -r requirements.txt pytest httpx
       - run: python -m pytest -q -p no:cacheprovider tests
 
@@ -89,8 +90,8 @@ jobs:
             | xargs -r -I{} gh api {} --jq .message)
           if [ -n "$NOTES" ]; then
             printf '%s\n\nDocker image: `%s:%s` (also `:latest`)\n' "$NOTES" "$IMAGE" "$V" > notes.md
-            gh release create "$TAG" --verify-tag --title "$TITLE $V" --notes-file notes.md
+            gh release create "$TAG" --verify-tag --title "$TITLE $V" --notes-file notes.md --latest
             exit 0
           fi
-          gh release create "$TAG" --verify-tag --title "CARACAL $V" --generate-notes \
+          gh release create "$TAG" --verify-tag --title "CARACAL $V" --generate-notes --latest \
             --notes "Docker image: \`$IMAGE:$V\` (also \`:latest\`)"

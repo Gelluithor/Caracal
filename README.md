@@ -65,6 +65,10 @@ on the system with the classic installation). Logins of websites are stored encr
 - **Dark mode** for the whole device or per item: the sites' own dark look, or forced dark for every page
 - **Several on one screen:** 2 to 4 websites or widgets side by side (two, three, four, or one large and two small),
   each in a window of its own with the same logins as any other website
+- **Permanent widgets:** a panel at the side (clock, weather, news, calendar, QR…) or a bar at the bottom with a running
+  text stay on the screen next to the playlist (*Playlist → Permanent widgets*)
+- **No flashes:** the picture on the screen stays until the next item is really drawn, so a dark room is not lit up by an
+  empty white page between two websites
 - **Where a page starts:** a website or a Grafana dashboard can start scrolled down. Set it on a live picture of the
   screen: the item stays on the TV, the wheel or the buttons scroll the real page, *Save this position*. Pages that
   scroll an inner panel (Grafana, web apps) work too, and the TV never shows a scroll bar
@@ -88,13 +92,17 @@ on the system with the classic installation). Logins of websites are stored encr
   shown one at a time from a queue, with your own look and sound per level
 - **Watchers** that ask an app's API for new items: Zammad, Jira, Redmine, Freshdesk, GitLab, GitHub, Zabbix (new
   problems of a host group) or any JSON API, with any method, body and headers (JSON-RPC, GraphQL)
+- **Read aloud:** the device reads notifications in English, Czech, Slovak, German or Polish, with a natural voice (Piper,
+  a download of 60 MB) or a basic one (eSpeak NG); the text never leaves the device. In **quiet hours** only critical
+  notifications make a sound
 - Details and examples in [docs/NOTIFICATIONS.md](docs/NOTIFICATIONS.md)
 
 ### Keep running
 
 - **Fullscreen watchdog**, and a website that keeps the screen black for five minutes gets the player restarted
 - **Small boards:** runs on a Raspberry Pi 4 with 1 GB (see [below](#small-boards-raspberry-pi-4-with-1-gb))
-- **Czech and English** admin UI with dark mode and built-in help, in the same look as CARACAL Fleet
+- **Quick search** (Ctrl/⌘ K): type a few letters to put an item on the screen or to open a page
+- **English and Czech** admin UI with dark mode and built-in help, in the same look as CARACAL Fleet
 
 ## Quick start
 
@@ -158,14 +166,34 @@ account (`POST /api/fleet/v1/admin`: created, or a new name and password that en
 
 ## Security
 
-- The player playlist (`/api/player/playlist`, `/api/player/playlist-expanded`) is only served to the device
-  itself, because it contains internal addresses.
-- Sign-in to the admin UI is limited to 10 failed attempts per 5 minutes per address.
+- **Two-step verification** (a code from an authenticator app, ten recovery codes) and **passkeys** (Bitwarden, a phone, a
+  YubiKey) are in the menu *… → Account and security*. A lost phone: CARACAL Fleet can set a new administrator password,
+  which also turns the second step off and removes the passkeys.
+- Sign-in is limited to 10 failed attempts per 5 minutes per address and 30 per account.
+- The player playlist, the website logins and the feeds of widgets are only served to the device itself (a key only its
+  own processes can read), because they contain internal addresses.
 - Deleting an image or a video from the playlist also deletes its file.
+- The player opens websites also with an invalid certificate, because internal servers often have a self-signed one. Give a
+  login profile only accounts with read access.
+
+### HTTPS and passkeys
+
+Browsers allow passkeys only over HTTPS and at a name, not at an IP address. Put a reverse proxy with a certificate in
+front of the administration, for example [Caddy](https://caddyserver.com/) on the device itself:
+
+```text
+tv.example.com {
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+The name must point to the device; for a name that is only in your network add `tls internal` and trust Caddy's
+certificate on your computers.
 
 ## Releases
 
-Raise the version in `VERSION` and push a tag `v<version>` (e.g. `v2026.10.07`). GitHub Actions builds the image
+CARACAL follows [Semantic Versioning](https://semver.org/) since 5.0.0; earlier versions were dates (2026.12.14 is the
+last one) and are older than any number. Raise the version in `VERSION` and push a tag `v<version>` (e.g. `v5.0.0`). GitHub Actions builds the image
 `ghcr.io/<owner>/caracal-node:<version>` and `:latest` for arm64 and amd64. Pushes to `main` build `:edge`.
 CARACAL Fleet reads the available versions from the registry.
 

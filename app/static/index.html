@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="cs">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -31,8 +31,20 @@
         <p id="loginSub" class="muted"></p>
         <label><span data-t="Uživatel|Username"></span><input name="username" autocomplete="username" required></label>
         <label><span data-t="Heslo|Password"></span><input name="password" type="password" autocomplete="current-password" required></label>
-        <button class="btn primary block" id="loginBtn" data-t="Pokračovat|Continue"></button>
-        <div id="loginError" class="form-error"></div>
+        <button class="btn primary block" id="loginBtn" data-t="Přihlásit se|Sign in"></button>
+        <div class="login-or" id="passkeyOr" hidden><span data-t="nebo|or"></span></div>
+        <button type="button" class="btn block passkey-btn" id="passkeyBtn" hidden></button>
+        <div id="loginError" class="form-error" role="alert"></div>
+      </form>
+      <form id="codeForm" class="login-card code-card" hidden>
+        <span class="code-mark" id="codeMark"></span>
+        <h2 id="codeTitle"></h2>
+        <p id="codeSub" class="muted"></p>
+        <div class="otp" id="loginOtp"><input inputmode="numeric" autocomplete="one-time-code" maxlength="8" aria-labelledby="codeTitle"><span aria-hidden="true"><i></i><i></i><i></i><b></b><i></i><i></i><i></i></span></div>
+        <label id="recoveryRow" hidden><span data-t="Záložní kód|Recovery code"></span><input name="recovery" autocomplete="off" spellcheck="false" placeholder="a1b2c3-d4e5f6"></label>
+        <button class="btn primary block" id="codeBtn" data-t="Ověřit|Verify"></button>
+        <div class="code-links"><button type="button" class="link" id="codeBack"></button><button type="button" class="link" id="codeSwitch"></button></div>
+        <div id="codeError" class="form-error" role="alert"></div>
       </form>
     </div>
   </div>
@@ -58,6 +70,7 @@
 
   <dialog id="modal"></dialog>
   <div id="toasts" aria-live="polite"></div>
+  <script src="/static/signin.js?v={{VERSION}}"></script>
   <script src="/static/notify-style.js?v={{VERSION}}"></script>
   <script src="/static/app.js?v={{VERSION}}"></script>
 </body>
