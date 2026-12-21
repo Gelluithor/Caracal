@@ -859,6 +859,7 @@ VIEWS.playlist = async (root, changed) => {
             <button class="mi" data-do="addMulti">${icon('grid')}<span>${T('Více na jedné obrazovce', 'Several on one screen')}</span></button>
             <button class="mi" data-do="addGrafana">${icon('grafana')}<span>${T('Grafana podle tagu', 'Grafana by tag')}</span></button>
             <button class="mi" data-do="addCamera">${icon('camera')}<span>${T('Kamera', 'Camera')}</span></button>
+            <button class="mi" data-do="addElenvar">${icon('eye')}<span>${T('Kamery z Elenvaru', 'Cameras from Elenvar')}</span></button>
             <button class="mi" data-do="upload">${icon('upload')}<span>${T('Obrázek nebo video', 'Picture or video')}</span></button></div></div></div>
       <ol class="list" id="plList"></ol></section>
       <section class="card" id="darkCard" hidden><div class="setting"><span><b>${T('Weby v tmavém režimu', 'Websites in dark mode')}</b>
@@ -1291,6 +1292,63 @@ async function cameraDialog(a = null) {
   });
 }
 ACT.addCamera = () => cameraDialog();
+
+// Cameras from Elenvar: the code is pasted once, then the cameras are picked with their pictures.
+ACT.addElenvar = async () => {
+  const st = await api('/api/elenvar');
+  if (!st.connected) return elenvarConnect();
+  let list;
+  try { list = await api('/api/elenvar/cameras'); } catch (e) { toast(e.message, 'err'); return elenvarConnect(); }
+  const groups = {};
+  list.cameras.forEach(c => { (groups[c.recorder] = groups[c.recorder] || []).push(c); });
+  modal({
+    title: T('Kamery z Elenvaru', 'Cameras from Elenvar'), wide: true, submit: T('Přidat', 'Add'),
+    body: `<div class="form"><div class="setting"><span><b>${esc(list.display)}</b><small>${esc(st.url)}</small></span><button type="button" class="btn sm" id="elvChange">${T('Změnit připojení', 'Change the connection')}</button></div>
+      ${Object.entries(groups).map(([r, cams]) => `<h3>${esc(r)}</h3><div class="elv-grid">${cams.map(c => `<label class="elv-cam"><input type="checkbox" name="cam" value="${c.id}" data-name="${esc(c.name)}"><img loading="lazy" alt="" src="/api/elenvar/cameras/${c.id}/snapshot">
+        <span>${esc(c.name)}${c.state === 'online' ? '' : ` <i class="tag bad">${T('nedostupná', 'unavailable')}</i>`}</span></label>`).join('')}</div>`).join('') || `<div class="note">${T('Elenvar této obrazovce žádnou kameru nepovolil.', 'Elenvar allows this display no camera.')}</div>`}
+      <div class="row2"><label>${T('Na obrazovce', 'On the screen')}<select name="mode">${opts([['grid', 'Všechny najednou v mřížce', 'All at once in a grid'], ['single', 'Každá zvlášť, jedna po druhé', 'Each on its own, one after another']], 'grid')}</select></label>
+        <label>${T('Doba zobrazení (s)', 'Display time (s)')}<input name="duration" type="number" min="5" value="30" required></label></div>
+      <label>${T('Název (nepovinný)', 'Name (optional)')}<input name="name" maxlength="200" placeholder="${T('podle kamer', 'after the cameras')}"></label></div>`,
+    onOpen: form => {
+      $('#elvChange', form).onclick = () => elenvarConnect(st);
+      $$('.elv-cam img', form).forEach(i => { i.onerror = () => { i.onerror = null; i.classList.add('none'); i.src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'; }; });
+    },
+    onSubmit: async (f, form) => {
+      const picked = $$('[name=cam]:checked', form).map(x => ({ id: Number(x.value), name: x.dataset.name })), duration = Number(f.get('duration')), name = f.get('name').trim();
+      if (!picked.length) throw new Error(T('Vyberte aspoň jednu kameru.', 'Choose at least one camera.'));
+      const grid = f.get('mode') === 'grid';
+      if (grid && picked.length > 9) throw new Error(T('V mřížce může být nejvýš 9 kamer.', 'A grid can have at most 9 cameras.'));
+      const items = grid ? [picked] : picked.map(p => [p]);
+      for (const cams of items) {
+        // one camera fills the screen: its main stream; several of them: the smaller ones, so the board keeps up
+        await api('/api/assets/camera', { json: { name: (grid || picked.length === 1 ? name : name && `${name} · ${cams[0].name}`) || cams.map(c => c.name).join(', ').slice(0, 200), duration, layout: 'auto',
+          streams: cams.map(c => ({ elenvar: c.id, name: c.name, quality: cams.length === 1 ? 'main' : 'sub' })) } });
+      }
+      toast(T(`Přidáno do playlistu: ${items.length}`, `Added to the playlist: ${items.length}`));
+      render(true);
+    },
+  });
+};
+function elenvarConnect(st = null) {
+  modal({
+    title: T('Připojit Elenvar', 'Connect Elenvar'), submit: T('Připojit', 'Connect'),
+    body: `<div class="form"><p class="muted">${T('V Elenvaru otevřete <b>Obrazovky → Přidat obrazovku</b>, vyberte kamery a zkopírujte připojovací kód. Hesla k záznamníkům do CARACAL nejdou.', 'In Elenvar open <b>Displays → Add display</b>, choose the cameras and copy the connection code. The passwords of the recorders do not come to CARACAL.')}</p>
+      <label>${T('Připojovací kód', 'Connection code')}<textarea name="code" rows="4" required spellcheck="false" placeholder="elenvar1.…"></textarea></label>
+      <label class="check" id="elvInsecure" hidden><input type="checkbox" name="insecure">${T('Certifikát Elenvaru nejde ověřit. Přesto se připojit (jen ve vlastní síti)', 'The certificate of Elenvar cannot be verified. Connect anyway (only in your own network)')}</label>
+      ${st ? `<button type="button" class="btn sm danger" id="elvOff">${T('Odpojit Elenvar', 'Disconnect Elenvar')}</button>` : ''}</div>`,
+    onOpen: form => { const off = $('#elvOff', form); if (off) off.onclick = async () => { await api('/api/elenvar', { method: 'DELETE' }); closeModal(); toast(T('Elenvar odpojen, přidané kamery v playlistu zůstaly', 'Elenvar disconnected, the cameras in the playlist stay')); }; },
+    onSubmit: async (f, form) => {
+      try { await api('/api/elenvar', { method: 'PUT', json: { code: f.get('code'), insecure: f.get('insecure') === 'on' } }); } catch (e) {
+        if (e.message !== 'elenvar_certificate') throw e;
+        $('#elvInsecure', form).hidden = false;
+        throw new Error(T('Certifikát Elenvaru nejde ověřit. Bývá to u jeho vlastního certifikátu v místní síti.', 'The certificate of Elenvar cannot be verified. That is usual with its own certificate in a local network.'));
+      }
+      toast(T('Elenvar připojen', 'Elenvar connected'));
+      await ACT.addElenvar();
+      return false;
+    },
+  });
+}
 
 function grafanaDialog(a = null) {
   const c = a ? grafanaCfg(a) : { kiosk: true };
