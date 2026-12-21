@@ -46,7 +46,7 @@ def from_loopback(app, port):
 @pytest.fixture(scope='module')
 def client(app_mod):
     c = TestClient(from_loopback(app_mod.app, 50000))
-    assert c.get('/api/setup-status').json() == {'needed': True}
+    assert c.get('/api/setup-status').json() == {'needed': True, 'passkeys': False}
     assert c.post('/api/setup', data={'username': 'admin', 'password': 'short'}).status_code == 400
     assert c.post('/api/setup', data={'username': 'admin', 'password': PW}).status_code == 200
     assert c.post('/api/setup', data={'username': 'x', 'password': PW}).status_code == 409
@@ -115,7 +115,7 @@ def test_playlist(app_mod, client, local):
     assert client.put(f'/api/assets/{web}/dark', json={'dark': 'force'}).json()['dark'] == 'force'
     assert client.put(f"/api/assets/{items['Pic']['id']}/dark", json={'dark': 'dark'}).status_code == 400
     assert client.put('/api/player/settings', json={'web_dark': 'dim'}).status_code == 400
-    assert client.put('/api/player/settings', json={'web_dark': 'dark'}).json() == {'web_dark': 'dark', 'layout': {}}
+    assert client.put('/api/player/settings', json={'web_dark': 'dark'}).json() == {'web_dark': 'dark', 'layout': {}, 'lang': 'en'}
     assert client.post('/api/grafana/discover', data={'grafana_url': 'https://g', 'tag': 'x'}).json()['count'] == 2
 
     # what the player gets

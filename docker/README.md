@@ -9,7 +9,7 @@ Images: `ghcr.io/gelluithor/caracal-node:<version>` for `linux/arm64` (Raspberry
 
 | Git event | Image tags |
 |---|---|
-| tag `v2026.10.06` | `2026.10.06`, `latest` |
+| tag `v5.0.0` | `5.0.0`, `latest` |
 | push to `main` | `edge` |
 
 ## Installation
@@ -35,7 +35,7 @@ curl -fsSL https://raw.githubusercontent.com/Gelluithor/Caracal/main/docker/inst
 `docker/install.sh` runs the node installer of CARACAL Fleet (`hub/bootstrap/install-node.sh`) without a hub:
 Docker, the user `caracal`, the X display, the KMS graphics driver on a Raspberry Pi (DietPi needs a reboot and a
 second run, the script says so), and the containers in `/opt/caracal-node`. A classic installation is converted and
-its data are kept. Options after `sudo bash -s --`: `--version 2026.10.25` (default `latest`), `--image`,
+its data are kept. Options after `sudo bash -s --`: `--version 5.0.0` (default `latest`), `--image`,
 `--docker-pool 10.200.0.0/16`, `--reinstall [--wipe-data]`. Open `http://<ip>:8080` and create the administrator.
 The node can join CARACAL Fleet later with *Add device → Fleet Agent only*.
 

@@ -6,6 +6,7 @@ watchers, sounds and picture, the screen picture, Fleet parity, dark websites an
 """
 import asyncio
 import base64
+import functools
 import hashlib
 import hmac
 import json
@@ -23,6 +24,7 @@ import urllib.request
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import jwt
 import psutil
@@ -31,6 +33,9 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Upload
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from passlib.context import CryptContext
+
+from app import passkeys, speech, twofactor
+from app.messages import tr
 
 # ------------------------------------------------------------------ storage and security
 
@@ -90,6 +95,15 @@ async def _security_headers(request: Request, call_next):
     return response
 
 
+def _lang(req):
+    return 'cs' if req.headers.get('x-lang') == 'cs' else 'en'
+
+
+@app.exception_handler(HTTPException)
+async def _error(request: Request, e: HTTPException):
+    return JSONResponse({'detail': tr(e.detail, _lang(request))}, status_code=e.status_code, headers=e.headers)
+
+
 def con():
     c = sqlite3.connect(DB)
     c.row_factory = sqlite3.Row
@@ -138,6 +152,13 @@ CREATE TABLE IF NOT EXISTS plays(id INTEGER PRIMARY KEY AUTOINCREMENT, asset_id 
     # login profiles: 'form' fills in the page's log-in form, 'http' answers the browser's HTTP Basic/Digest pop-up
     if 'auth_type' not in _columns(c, 'auth_profiles'):
         c.execute("ALTER TABLE auth_profiles ADD COLUMN auth_type TEXT DEFAULT 'form'")
+    # two-factor sign-in of the administrator and passkeys (app/twofactor.py, app/passkeys.py)
+    for col, ddl in (('totp_secret', "TEXT DEFAULT ''"), ('totp_pending', "TEXT DEFAULT ''"), ('totp_recovery', "TEXT DEFAULT '[]'"),
+                     ('totp_last', 'INTEGER DEFAULT 0')):
+        if col not in _columns(c, 'users'):
+            c.execute(f'ALTER TABLE users ADD COLUMN {col} {ddl}')
+    c.execute('CREATE TABLE IF NOT EXISTS passkeys(id INTEGER PRIMARY KEY, user_id INTEGER, credential_id TEXT UNIQUE, public BLOB, '
+              'rp_id TEXT, sign_count INTEGER DEFAULT 0, name TEXT, created REAL, last_used REAL)')
     c.commit()
     c.close()
 
@@ -157,8 +178,30 @@ _LOCAL_KEY = _LOCAL_KEY_FILE.read_text().strip()
 
 def _local_only(req: Request):
     if not req.client or req.client.host not in ('127.0.0.1', '::1') or \
-            not secrets.compare_digest(req.headers.get('X-Caracal-Local', ''), _LOCAL_KEY):
+            not secrets.compare_digest(req.headers.get('X-Caracal-Local', '').encode(), _LOCAL_KEY.encode()):
         raise HTTPException(403)
+
+
+# The player's browser shows the widgets of this node, whose feeds the node reads for them. A page cannot send the key
+# above, so the player gives its browser a cookie derived from it.
+_PLAYER_COOKIE = hmac.new(_LOCAL_KEY.encode(), b'player browser', hashlib.sha256).hexdigest()
+
+
+def _player_browser(req: Request):
+    return secrets.compare_digest(req.cookies.get('caracal_player', '').encode(), _PLAYER_COOKIE.encode())
+
+
+def _client_ip(req: Request):
+    """The address to count failed sign-ins by. Behind a reverse proxy on this device every request comes from the
+    loopback address; the proxy then says who asked (the last address it added, the ones before it can be made up)."""
+    ip = req.client.host if req.client else ''
+    if ip in ('127.0.0.1', '::1'):
+        ip = req.headers.get('x-forwarded-for', '').rsplit(',', 1)[-1].strip()[:64] or ip
+    return ip
+
+
+def _https(req: Request):
+    return req.url.scheme == 'https' or req.headers.get('x-forwarded-proto', '').split(',')[0].strip().lower() == 'https'
 
 
 def _remove_media(source):
@@ -169,6 +212,20 @@ def _remove_media(source):
         (MEDIA / Path(source).name).unlink(missing_ok=True)
 
 
+# The state file is read, changed and written by requests that may run at the same time (the player reports every second):
+# without a lock around the whole change a command or a request to restart could be overwritten and lost.
+_STATE_CHANGE = threading.RLock()
+
+
+def _state_change(fn):
+    @functools.wraps(fn)
+    def locked(*a, **k):
+        with _STATE_CHANGE:
+            return fn(*a, **k)
+    return locked
+
+
+@_state_change
 def request_player_restart():
     if RUNTIME != 'docker':
         subprocess.Popen(['sudo', '/bin/systemctl', 'restart', 'caracal-player.service'], stdout=subprocess.DEVNULL,
@@ -180,6 +237,7 @@ def request_player_restart():
     return True
 
 
+@_state_change
 def request_reboot():
     if RUNTIME != 'docker':
         subprocess.Popen(['sudo', '/bin/systemctl', 'reboot'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -218,9 +276,9 @@ def tok(i):
                        'exp': datetime.now(timezone.utc) + timedelta(days=1)}, secret, algorithm='HS256')
 
 
-def _session(uid):
+def _session(uid, req):
     r = JSONResponse({'ok': 1})
-    r.set_cookie('session', tok(uid), httponly=True, samesite='strict')
+    r.set_cookie('session', tok(uid), httponly=True, samesite='strict', secure=_https(req))
     return r
 
 
@@ -234,11 +292,11 @@ def home():
 
 @app.get('/api/setup-status')
 def setup_status():
-    return {'needed': not rows('SELECT id FROM users LIMIT 1')}
+    return {'needed': not rows('SELECT id FROM users LIMIT 1'), 'passkeys': bool(rows('SELECT id FROM passkeys LIMIT 1'))}
 
 
 @app.post('/api/setup')
-def setup(username: str = Form(...), password: str = Form(...)):
+def setup(request: Request, username: str = Form(...), password: str = Form(...)):
     if rows('SELECT id FROM users LIMIT 1'):
         raise HTTPException(409, 'Setup completed')
     if len(password) < 10:
@@ -247,22 +305,212 @@ def setup(username: str = Form(...), password: str = Form(...)):
     uid = c.execute('INSERT INTO users(username,password_hash) VALUES(?,?)', (username, pwd.hash(password))).lastrowid
     c.commit()
     c.close()
-    return _session(uid)
+    return _session(uid, request)
+
+
+_LOGIN_WINDOW, _LOGIN_PER_IP, _LOGIN_PER_USER = 300, 10, 30
+_NO_USER_HASH = pwd.hash(secrets.token_hex(8))
+
+
+def _login_guard(request, username=''):
+    """429 after too many failed attempts from one address or for one account; returns the function that counts another."""
+    now, keys = time.time(), [(_client_ip(request), _LOGIN_PER_IP)]
+    if username:
+        keys.append(('user:' + username.lower()[:64], _LOGIN_PER_USER))   # also when the attempts come from many addresses
+    if len(_login_fails) > 5000:
+        for k in [k for k, v in list(_login_fails.items()) if not v or v[-1] < now - _LOGIN_WINDOW]:
+            _login_fails.pop(k, None)
+    for key, limit in keys:
+        if len([t for t in _login_fails.get(key, []) if t > now - _LOGIN_WINDOW]) >= limit:
+            raise HTTPException(429, 'Příliš mnoho pokusů o přihlášení, zkuste to za 5 minut')
+
+    def failed():
+        for key, _ in keys:
+            _login_fails[key] = [t for t in _login_fails.get(key, []) if t > now - _LOGIN_WINDOW] + [now]
+
+    def passed():
+        for key, _ in keys:
+            _login_fails.pop(key, None)
+    return failed, passed
+
+
+def _second_factor(u, code):
+    """A code of the authenticator app or a recovery code; each is accepted once."""
+    c = con()
+    try:
+        c.execute('BEGIN IMMEDIATE')   # two requests with the same code: only one of them gets in
+        row = c.execute('SELECT totp_secret, totp_last, totp_recovery FROM users WHERE id=?', (u['id'],)).fetchone()
+        counter = twofactor.match(row['totp_secret'], code, row['totp_last'] or 0)
+        if counter:
+            c.execute('UPDATE users SET totp_last=? WHERE id=?', (counter, u['id']))
+        else:
+            hashes, h = json.loads(row['totp_recovery'] or '[]'), twofactor.recovery_hash(code)
+            if h not in hashes:
+                return False
+            hashes.remove(h)
+            c.execute('UPDATE users SET totp_recovery=? WHERE id=?', (json.dumps(hashes), u['id']))
+        c.commit()
+        return True
+    finally:
+        c.close()
 
 
 @app.post('/api/login')
-def login(request: Request, username: str = Form(...), password: str = Form(...)):
-    ip = request.client.host if request.client else ''
-    now = time.time()
-    recent = [t for t in _login_fails.get(ip, []) if t > now - 300]
-    if len(recent) >= 10:
-        raise HTTPException(429, 'Příliš mnoho pokusů o přihlášení, zkuste to za 5 minut')
+def login(request: Request, username: str = Form(...), password: str = Form(...), code: str = Form('')):
+    failed, passed = _login_guard(request, username)
     r = rows('SELECT * FROM users WHERE username=?', (username,))
-    if not r or not pwd.verify(password, r[0]['password_hash']):
-        _login_fails[ip] = recent + [now]
+    # verified also for an unknown name, so the time of the answer does not say which names exist
+    valid = pwd.verify(password, r[0]['password_hash'] if r else _NO_USER_HASH)
+    if not r or not valid:
+        failed()
         raise HTTPException(401, 'Chybné přihlášení')
-    _login_fails.pop(ip, None)
-    return _session(r[0]['id'])
+    if r[0]['totp_secret']:
+        if not code.strip():
+            raise HTTPException(401, 'totp_required')
+        if not _second_factor(r[0], code):
+            failed()
+            raise HTTPException(401, 'invalid_totp')
+    passed()
+    return _session(r[0]['id'], request)
+
+
+# ------------------------------------------------------------------ the account: password, two-factor sign-in, passkeys
+
+_APP_NAME = 'CARACAL'
+
+
+def _own_password(u, password, request):
+    """Changes that weaken the sign-in need the password again (a computer left unlocked, a stolen session)."""
+    failed, passed = _login_guard(request, u['username'])
+    if not pwd.verify(str(password or ''), rows('SELECT password_hash FROM users WHERE id=?', (u['id'],))[0]['password_hash']):
+        failed()
+        raise HTTPException(403, 'Heslo nesouhlasí')
+    passed()
+
+
+def _user_update(uid, **values):
+    c = con()
+    c.execute(f"UPDATE users SET {','.join(k + '=?' for k in values)} WHERE id=?", (*values.values(), uid))
+    c.commit()
+    c.close()
+
+
+def _passkey_error(e):
+    return HTTPException(400, {'passkey_host': 'passkey_host', 'passkey_expired': 'Čas na potvrzení vypršel, zkuste to znovu'}.get(
+        str(e), 'Přístupový klíč se nepodařilo ověřit'))
+
+
+@app.get('/api/account')
+def account(u=Depends(auth)):
+    r = rows('SELECT totp_secret, totp_recovery FROM users WHERE id=?', (u['id'],))[0]
+    return {'username': u['username'], 'totp': bool(r['totp_secret']), 'recovery_left': len(json.loads(r['totp_recovery'] or '[]')),
+            'passkeys': rows('SELECT id, name, rp_id, created, last_used FROM passkeys WHERE user_id=? ORDER BY id', (u['id'],))}
+
+
+@app.put('/api/account/password')
+async def account_password(request: Request, u=Depends(auth)):
+    d = await request.json()
+    _own_password(u, d.get('password'), request)
+    if not 10 <= len(str(d.get('new_password') or '')) <= 200:
+        raise HTTPException(400, 'Heslo musí mít nejméně 10 znaků')
+    _user_update(u['id'], password_hash=pwd.hash(str(d['new_password'])))
+    return _session(u['id'], request)      # the other sessions end with the old password
+
+
+@app.post('/api/account/totp/setup')
+def totp_setup(u=Depends(auth)):
+    if rows('SELECT totp_secret FROM users WHERE id=?', (u['id'],))[0]['totp_secret']:
+        raise HTTPException(409, 'Dvoufázové přihlášení je už zapnuté')
+    key = twofactor.new_secret()
+    _user_update(u['id'], totp_pending=key)
+    return {'secret': key, 'qr': twofactor.qr_svg(twofactor.uri(key, f"{u['username']}@{socket.gethostname()}", _APP_NAME))}
+
+
+@app.post('/api/account/totp/enable')
+async def totp_enable(request: Request, u=Depends(auth)):
+    d = await request.json()
+    r = rows('SELECT totp_secret, totp_pending FROM users WHERE id=?', (u['id'],))[0]
+    counter = twofactor.match(r['totp_pending'], d.get('code'))
+    if r['totp_secret'] or not counter:
+        raise HTTPException(400, 'invalid_totp')
+    codes = twofactor.recovery_codes()
+    _user_update(u['id'], totp_secret=r['totp_pending'], totp_pending='', totp_last=counter,
+                 totp_recovery=json.dumps([twofactor.recovery_hash(x) for x in codes]))
+    return {'ok': True, 'recovery_codes': codes}
+
+
+@app.post('/api/account/totp/disable')
+async def totp_disable(request: Request, u=Depends(auth)):
+    _own_password(u, (await request.json()).get('password'), request)
+    _user_update(u['id'], totp_secret='', totp_pending='', totp_recovery='[]', totp_last=0)
+    return {'ok': True}
+
+
+@app.post('/api/account/passkeys/begin')
+async def passkey_begin(request: Request, u=Depends(auth)):
+    _own_password(u, (await request.json()).get('password'), request)
+    try:
+        return passkeys.begin_register(request.headers.get('host'), _APP_NAME, u['id'], u['username'],
+                                       [r['public'] for r in rows('SELECT public FROM passkeys WHERE user_id=?', (u['id'],))])
+    except passkeys.PasskeyError as e:
+        raise _passkey_error(e)
+
+
+@app.post('/api/account/passkeys')
+async def passkey_add(request: Request, u=Depends(auth)):
+    d = await request.json()
+    try:
+        k = passkeys.finish_register(d.get('key'), u['id'], d.get('response') or {})
+    except passkeys.PasskeyError as e:
+        raise _passkey_error(e)
+    c = con()
+    try:
+        c.execute('INSERT INTO passkeys(user_id,credential_id,public,rp_id,sign_count,name,created) VALUES(?,?,?,?,?,?,?)',
+                  (u['id'], k['credential_id'], k['public'], k['rp_id'], k['sign_count'], str(d.get('name') or '').strip()[:60] or k['rp_id'], time.time()))
+        c.commit()
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, 'Tenhle klíč už je přidaný')
+    finally:
+        c.close()
+    return {'ok': True}
+
+
+@app.delete('/api/account/passkeys/{key_id}')
+def passkey_delete(key_id: int, u=Depends(auth)):
+    c = con()
+    c.execute('DELETE FROM passkeys WHERE id=? AND user_id=?', (key_id, u['id']))
+    c.commit()
+    c.close()
+    return {'ok': True}
+
+
+@app.post('/api/login/passkey/begin')
+def passkey_login_begin(request: Request):
+    _login_guard(request)
+    try:
+        return passkeys.begin_login(request.headers.get('host'), _APP_NAME)
+    except passkeys.PasskeyError as e:
+        raise _passkey_error(e)
+
+
+@app.post('/api/login/passkey')
+async def passkey_login(request: Request):
+    d = await request.json()
+    failed, passed = _login_guard(request)
+    try:
+        row, count = passkeys.finish_login(d.get('key'), d.get('response') or {},
+                                           lambda cid: (rows('SELECT * FROM passkeys WHERE credential_id=?', (cid,)) or [None])[0])
+    except passkeys.PasskeyError as e:
+        failed()
+        raise _passkey_error(e)
+    if not rows('SELECT id FROM users WHERE id=?', (row['user_id'],)):
+        raise HTTPException(401, 'Chybné přihlášení')
+    c = con()
+    c.execute('UPDATE passkeys SET sign_count=?, last_used=? WHERE id=?', (count, time.time(), row['id']))
+    c.commit()
+    c.close()
+    passed()
+    return _session(row['user_id'], request)
 
 
 @app.get('/api/me')
@@ -848,7 +1096,11 @@ def player_profile(i: int, req: Request):
 @app.post('/api/v2/player/heartbeat')
 async def player_heartbeat(req: Request):
     _local_only(req)
-    d = await req.json()
+    return _heartbeat(await req.json())
+
+
+@_state_change
+def _heartbeat(d):
     state = _cc2_read()
     now = time.time()
     _record_play(state, d, now)
@@ -885,6 +1137,7 @@ def live_options(u=Depends(auth)):
     return options
 
 
+@_state_change
 def _player_command(action, item_id=None, collection_id=None, extra=None):
     """Validate a live control command and hand it to the player (used by the admin UI and by Fleet)."""
     # reload: the item on the screen is loaded again (sign-in, zoom); the countdown and a freeze stay as they are
@@ -982,6 +1235,7 @@ def _overlay_state():
     return {'enabled': bool(state.get('overlay_enabled', True)), 'size': int(state.get('overlay_size', 16))}
 
 
+@_state_change
 def _save_overlay(data):
     """The countdown bar at the bottom of the screen: on/off and its height."""
     state, current = _cc2_read(), _overlay_state()
@@ -1038,7 +1292,7 @@ _FLEET_IMAGE={'.png','.jpg','.jpeg','.webp','.gif'};_FLEET_VIDEO={'.mp4','.webm'
 def _fleet_auth(req:Request):
  try:key=_FLEET_KEY_FILE.read_text().strip()
  except OSError:raise HTTPException(503,'Fleet Agent is not configured')
- if not key or not hmac.compare_digest(req.headers.get('X-Fleet-Key',''),key):raise HTTPException(401,'Invalid Fleet key')
+ if not key or not hmac.compare_digest(req.headers.get('X-Fleet-Key','').encode(),key.encode()):raise HTTPException(401,'Invalid Fleet key')
 def _fleet_duration(value):
  try:return max(5,int(float(value)))
  except (TypeError,ValueError):raise HTTPException(400,'Invalid duration')
@@ -1261,7 +1515,8 @@ _NTF_CRITICAL={'critical','crit','error','err','fatal','emergency','alert','disa
 _NTF_WARNING={'warning','warn','average','degraded','major','4'}
 _NTF_SUCCESS={'success','ok','resolved','up','good','recovered'}
 _NTF_POSITIONS=('top-right','top-left','top','bottom-right','bottom-left','bottom','center')
-_NTF_DEFAULTS={'enabled':'1','position':'top-right','duration':'8','max_queue':'20','scale':'100','sound':'off','volume':'70','sound_device':'','history_max':'500','history_days':'7','style':'','cast':'critical'}
+_NTF_DEFAULTS={'enabled':'1','position':'top-right','duration':'8','max_queue':'20','scale':'100','sound':'off','volume':'70','sound_device':'','history_max':'500','history_days':'7','style':'','cast':'critical',
+ 'speech':'off','speech_lang':'en','speech_voice':'basic','quiet_from':'','quiet_to':'','quiet_tz':''}
 _NTF_CAST=('none','critical','all')   # which notifications come on the screen during a cast
 # The look of notifications on the screen, drawn by the overlay with Tk: colours, an icon per level, the shape (a stripe,
 # a solid colour or a border), the font, the width (100 = a banner across the screen), opacity, what is shown and the
@@ -1333,6 +1588,8 @@ CREATE TABLE IF NOT EXISTS notify_settings(key TEXT PRIMARY KEY,value TEXT);""")
 # notifications.sound: NULL = by the sound setting, 0 = silent, 1 = always
 if 'sound' not in [r[1] for r in c.execute('PRAGMA table_info(notifications)').fetchall()]:c.execute('ALTER TABLE notifications ADD COLUMN sound INTEGER')
 # notifications.look: JSON with the picture of this one notification ({"image": false} or a place and size), NULL = the look
+# notifications.speak: NULL = by the setting, 0 = never, 1 = always read aloud
+if 'speak' not in [r[1] for r in c.execute('PRAGMA table_info(notifications)').fetchall()]:c.execute('ALTER TABLE notifications ADD COLUMN speak INTEGER')
 if 'look' not in [r[1] for r in c.execute('PRAGMA table_info(notifications)').fetchall()]:c.execute('ALTER TABLE notifications ADD COLUMN look TEXT')
 c.commit();c.close()
 # notifications.done: 0 waiting or on screen, 1 shown, 2 dropped or expired, 3 removed by the administrator
@@ -1340,7 +1597,13 @@ c.commit();c.close()
 def _ntf_hash(token):return hashlib.sha256(token.encode()).hexdigest()
 def _ntf_settings():
  s=dict(_NTF_DEFAULTS);s.update({r['key']:r['value'] for r in rows('SELECT key,value FROM notify_settings')})
- return {'enabled':s['enabled']=='1','position':s['position'] if s['position'] in _NTF_POSITIONS else 'top-right','duration':int(s['duration']),'max_queue':int(s['max_queue']),'scale':int(s['scale']),'sound':s['sound'] if s['sound'] in _NTF_SOUNDS else 'off','volume':int(s['volume']),'sound_device':s['sound_device'],'history_max':int(s['history_max']),'history_days':int(s['history_days']),'style':_ntf_style_stored(s['style']),'cast':s['cast'] if s['cast'] in _NTF_CAST else 'critical'}
+ return {'enabled':s['enabled']=='1','position':s['position'] if s['position'] in _NTF_POSITIONS else 'top-right','duration':int(s['duration']),'max_queue':int(s['max_queue']),'scale':int(s['scale']),'sound':s['sound'] if s['sound'] in _NTF_SOUNDS else 'off','volume':int(s['volume']),'sound_device':s['sound_device'],'history_max':int(s['history_max']),'history_days':int(s['history_days']),'style':_ntf_style_stored(s['style']),'speech':s['speech'] if s['speech'] in _NTF_SOUNDS else 'off','speech_lang':s['speech_lang'] if s['speech_lang'] in speech.LANGS else 'en','speech_voice':s['speech_voice'],'quiet_from':s['quiet_from'],'quiet_to':s['quiet_to'],'quiet_tz':s['quiet_tz'],'cast':s['cast'] if s['cast'] in _NTF_CAST else 'critical'}
+def _quiet_now(s,now=None):
+ # the time of the administrator's browser: the clock of a container is usually in UTC
+ if not s['quiet_from'] or not s['quiet_to'] or s['quiet_from']==s['quiet_to']:return False
+ try:t=(now or datetime.now(timezone.utc)).astimezone(ZoneInfo(s['quiet_tz']) if s['quiet_tz'] else None).strftime('%H:%M')
+ except Exception:return False
+ return s['quiet_from']<=t<s['quiet_to'] if s['quiet_from']<s['quiet_to'] else t>=s['quiet_from'] or t<s['quiet_to']
 def _ntf_text(value,limit):
  text=re.sub(r'[\x00-\x08\x0b-\x1f\x7f]','',str(value if value is not None else '')).strip()
  text=re.sub(r'\n{3,}','\n\n',text)
@@ -1393,7 +1656,7 @@ def _ntf_item(d,headers=None):
  message=_ntf_text(next((d[k] for k in ('message','text','body','msg','description','content') if d.get(k) not in (None,'')),''),600)
  if not title and not message:raise HTTPException(400,'Notification needs a title or a message')
  level=_ntf_level(d.get('level') or d.get('severity') or d.get('priority') or d.get('type') or headers.get('x-level') or headers.get('priority') or headers.get('x-priority'))
- return {'title':title,'message':message,'level':level,'key':_ntf_text(d.get('key') or d.get('dedup_key') or d.get('tag') or headers.get('x-key'),200) or None,'duration':_ntf_duration(d.get('duration') or headers.get('x-duration')),'source':_ntf_text(d.get('source') or d.get('app'),60) or None,'sound':_ntf_sound(d['sound'] if 'sound' in d else headers.get('x-sound')),'look':_ntf_picture(d,headers)}
+ return {'title':title,'message':message,'level':level,'key':_ntf_text(d.get('key') or d.get('dedup_key') or d.get('tag') or headers.get('x-key'),200) or None,'duration':_ntf_duration(d.get('duration') or headers.get('x-duration')),'source':_ntf_text(d.get('source') or d.get('app'),60) or None,'sound':_ntf_sound(d['sound'] if 'sound' in d else headers.get('x-sound')),'speak':_ntf_sound(d['speak'] if 'speak' in d else headers.get('x-speak')),'look':_ntf_picture(d,headers)}
 
 def _ntf_from_alerts(p):
  # Grafana alerting and Prometheus Alertmanager webhooks
@@ -1464,7 +1727,7 @@ def _ntf_enqueue(token_id,source,items):
     if it['key']:
      row=c.execute('SELECT id FROM notifications WHERE done=0 AND key=? AND COALESCE(token_id,0)=? ORDER BY id DESC LIMIT 1',(it['key'],token_id or 0)).fetchone()
      if row:
-      c.execute('UPDATE notifications SET title=?,message=?,level=?,priority=?,source=?,duration=MAX(duration,?),look=? WHERE id=?',(it['title'],it['message'],it['level'],priority,src,duration,it.get('look'),row['id']))
+      c.execute('UPDATE notifications SET title=?,message=?,level=?,priority=?,source=?,duration=MAX(duration,?),look=?,speak=? WHERE id=?',(it['title'],it['message'],it['level'],priority,src,duration,it.get('look'),it.get('speak'),row['id']))
       result['updated']+=1;result['ids'].append(row['id']);continue
     own=c.execute('SELECT COUNT(*) FROM notifications WHERE done=0 AND shown_at IS NULL AND COALESCE(token_id,0)=?',(token_id or 0,)).fetchone()[0]
     if own>=_NTF_PER_SOURCE and not _ntf_evict(c,priority,token_id or 0):result['dropped']+=1;continue
@@ -1472,7 +1735,7 @@ def _ntf_enqueue(token_id,source,items):
     waiting=lambda:c.execute('SELECT COUNT(*) FROM notifications WHERE done=0 AND shown_at IS NULL').fetchone()[0]
     while waiting()>=s['max_queue'] and _ntf_evict(c,priority):pass
     if waiting()>=s['max_queue']:result['dropped']+=1;continue
-    q=c.execute('INSERT INTO notifications(token_id,source,title,message,level,priority,key,duration,created,sound,look) VALUES(?,?,?,?,?,?,?,?,?,?,?)',(token_id,src,it['title'],it['message'],it['level'],priority,it['key'],duration,now,it.get('sound'),it.get('look')))
+    q=c.execute('INSERT INTO notifications(token_id,source,title,message,level,priority,key,duration,created,sound,look,speak) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',(token_id,src,it['title'],it['message'],it['level'],priority,it['key'],duration,now,it.get('sound'),it.get('look'),it.get('speak')))
     result['queued']+=1;result['ids'].append(q.lastrowid)
    c.commit()
   finally:c.close()
@@ -1548,9 +1811,34 @@ def notify_overlay(req:Request):
   current={k:cur[k] for k in ('id','title','message','level','source','duration')};current['remaining']=max(0.0,cur['shown_at']+cur['duration']-now)
   try:current['look']=json.loads(cur['look']) if cur['look'] else {}
   except (ValueError,IndexError,KeyError):current['look']={}
-  current['sound']=cur['sound']==1 or (cur['sound']!=0 and (cur['priority'] or 1)>=_NTF_SOUNDS[s['sound']])
+  priority=cur['priority'] or 1;loud=priority>=3 or not _quiet_now(s)   # quiet hours: only critical ones make a sound
+  current['sound']=loud and (cur['sound']==1 or (cur['sound']!=0 and priority>=_NTF_SOUNDS[s['sound']]))
+  current['speak']=loud and (cur['speak']==1 or (cur['speak']!=0 and priority>=_NTF_SOUNDS[s['speech']]))
  return {'enabled':s['enabled'],'position':s['position'],'scale':s['scale'],'volume':s['volume'],'sound_device':s['sound_device'],'sounds':{k:v['sha256'][:16] for k,v in _snd_meta().items()},'style':s['style'],'current':current,'waiting':waiting,
   'image':(_img_meta().get('sha256') or '')[:16],'screenshot':_shot_pending(),'cast':casting}
+
+@app.get('/api/notify/speech/{notification_id}/overlay')
+def notify_speech_overlay(notification_id:int,req:Request):
+ # the notification read aloud, as WAV; the overlay asks for it when it shows the notification
+ _local_only(req);r=rows('SELECT title,message FROM notifications WHERE id=?',(notification_id,))
+ text=speech.sentence(r[0]['title'],r[0]['message']) if r else ''
+ if not text:raise HTTPException(404)
+ s=_ntf_settings();path=speech.wav(DATA,text,s['speech_lang'],s['speech_voice'])
+ if not path:raise HTTPException(503,'Speech is not available')
+ return FileResponse(path,media_type='audio/wav')
+def _voice(lang,remove=False):
+ if lang not in speech.VOICES:raise HTTPException(400,'Neznámý jazyk')
+ (speech.remove if remove else speech.download)(DATA,lang);return speech.status(DATA)
+@app.get('/api/notify/speech')
+def notify_speech(u=Depends(auth)):return speech.status(DATA)
+@app.post('/api/notify/speech/voices/{lang}')
+def notify_voice_download(lang:str,u=Depends(auth)):return _voice(lang)
+@app.delete('/api/notify/speech/voices/{lang}')
+def notify_voice_remove(lang:str,u=Depends(auth)):return _voice(lang,True)
+@app.get('/api/fleet/v1/notify/speech')
+def fleet_notify_speech(req:Request):_fleet_auth(req);return speech.status(DATA)
+@app.post('/api/fleet/v1/notify/speech/voices/{lang}')
+def fleet_notify_voice_download(lang:str,req:Request):_fleet_auth(req);return _voice(lang)
 
 # administration
 @app.get('/api/notify/settings')
@@ -1567,6 +1855,7 @@ def _ntf_save_settings(d,req,actor):
   s['sound']=str(d.get('sound',s['sound']));s['volume']=int(d.get('volume',s['volume']));s['sound_device']=str(d.get('sound_device',s['sound_device']) or '').strip()
   s['history_max']=int(d.get('history_max',s['history_max']));s['history_days']=int(d.get('history_days',s['history_days']))
   s['cast']=str(d.get('cast',s['cast']))
+  for k in ('speech','speech_lang','speech_voice','quiet_from','quiet_to','quiet_tz'):s[k]=str(d.get(k,s[k]) or '').strip()
  except (TypeError,ValueError):raise HTTPException(400,'Neplatné nastavení')
  if 'style' in d:
   try:s['style']=_ntf_style(d['style'],s['style'])
@@ -1576,6 +1865,11 @@ def _ntf_save_settings(d,req,actor):
  if not 1<=s['max_queue']<=200:raise HTTPException(400,'Fronta musí mít 1 až 200 míst')
  if not 50<=s['scale']<=300:raise HTTPException(400,'Velikost musí být 50 až 300 %')
  if s['sound'] not in _NTF_SOUNDS:raise HTTPException(400,'Neplatné nastavení zvuku')
+ if s['speech'] not in _NTF_SOUNDS or s['speech_lang'] not in speech.LANGS or s['speech_voice'] not in ('basic','natural'):raise HTTPException(400,'Neplatné nastavení předčítání')
+ if bool(s['quiet_from'])!=bool(s['quiet_to']) or any(s[k] and not re.fullmatch(r'([01]\d|2[0-3]):[0-5]\d',s[k]) for k in ('quiet_from','quiet_to')):raise HTTPException(400,'Tichý režim potřebuje začátek i konec ve tvaru HH:MM')
+ if s['quiet_tz']:
+  try:ZoneInfo(s['quiet_tz'])
+  except Exception:raise HTTPException(400,'Neznámé časové pásmo')
  if s['cast'] not in _NTF_CAST:raise HTTPException(400,'Neplatné nastavení oznámení během promítání')
  if not 0<=s['volume']<=100:raise HTTPException(400,'Hlasitost musí být 0 až 100 %')
  # ALSA device name passed to aplay -D, e.g. default, hdmi:CARD=vc4hdmi0,DEV=0, plughw:1,0
@@ -1650,9 +1944,10 @@ def notify_history_clear(req:Request,u=Depends(auth)):
  with _NTF_LOCK:c=con();n=c.execute('DELETE FROM notifications WHERE done>0').rowcount;c.commit();c.close()
  _ntf_audit(req,u,'Historie oznámení smazána',f'{n} záznamů')
  return {'ok':True,'deleted':n}
+def _audit_entries(entries,lang):return [{**e,'action':tr(e['action'],lang),'detail':tr(e['detail'],lang)} for e in entries]
 @app.get('/api/notify/audit')
-def notify_audit_log(limit:int=200,u=Depends(auth)):
- return {'count':rows('SELECT COUNT(*) AS n FROM notify_audit')[0]['n'],'max':_NTF_AUDIT_MAX,'days':_NTF_AUDIT_DAYS,'entries':rows('SELECT * FROM notify_audit ORDER BY id DESC LIMIT ?',(max(1,min(_NTF_AUDIT_MAX,limit)),))}
+def notify_audit_log(req:Request,limit:int=200,u=Depends(auth)):
+ return {'count':rows('SELECT COUNT(*) AS n FROM notify_audit')[0]['n'],'max':_NTF_AUDIT_MAX,'days':_NTF_AUDIT_DAYS,'entries':_audit_entries(rows('SELECT * FROM notify_audit ORDER BY id DESC LIMIT ?',(max(1,min(_NTF_AUDIT_MAX,limit)),)),_lang(req))}
 @app.post('/api/notify/audit/clear')
 def notify_audit_clear(req:Request,u=Depends(auth)):
  # the clearing itself stays in the log, so it is visible who removed the rest
@@ -1920,7 +2215,7 @@ def _wch_fields(d,current=None):
  return out
 
 @app.get('/api/notify/watchers')
-def notify_watchers(u=Depends(auth)):return rows(f'SELECT {_WCH_COLUMNS} FROM notify_watchers ORDER BY name COLLATE NOCASE,id')
+def notify_watchers(req:Request,u=Depends(auth)):return [{**w,'last_error':tr(w['last_error'],_lang(req))} for w in rows(f'SELECT {_WCH_COLUMNS} FROM notify_watchers ORDER BY name COLLATE NOCASE,id')]
 @app.post('/api/notify/watchers')
 async def notify_watcher_create(req:Request,u=Depends(auth)):return _wch_create(await req.json(),req,u)
 def _wch_create(d,req,actor):
@@ -2194,8 +2489,8 @@ async def fleet_screenshot(req:Request):
 # countdown on the TV, the notification queue, history and audit log, the node's notification tokens, trying a
 # watcher before saving it and trying a Grafana tag. Authenticated with the Fleet key.
 def _fleet_admin_state():
- r=rows('SELECT username FROM users ORDER BY id LIMIT 1')
- return {'configured':bool(r),'username':r[0]['username'] if r else ''}
+ r=rows('SELECT id,username,totp_secret FROM users ORDER BY id LIMIT 1')
+ return {'configured':bool(r),'username':r[0]['username'] if r else '','totp':bool(r and r[0]['totp_secret']),'passkeys':rows('SELECT COUNT(*) n FROM passkeys WHERE user_id=?',(r[0]['id'],))[0]['n'] if r else 0}
 @app.post('/api/fleet/v1/admin')
 async def fleet_admin(req:Request):
  # creates the web administrator (before the first-run setup) or sets a new name and password of the existing one
@@ -2204,7 +2499,9 @@ async def fleet_admin(req:Request):
  if not 10<=len(password)<=200:raise HTTPException(400,'Password must have 10 to 200 characters')
  c=con();r=c.execute('SELECT id FROM users ORDER BY id LIMIT 1').fetchone()
  if r and c.execute('SELECT 1 FROM users WHERE username=? AND id!=?',(username,r['id'])).fetchone():c.close();raise HTTPException(409,'User name already used')
- if r:c.execute('UPDATE users SET username=?,password_hash=? WHERE id=?',(username,pwd.hash(password),r['id']))
+ if r:   # also the way back in after a lost phone: the second factor and the passkeys go with the old password
+  c.execute("UPDATE users SET username=?,password_hash=?,totp_secret='',totp_pending='',totp_recovery='[]',totp_last=0 WHERE id=?",(username,pwd.hash(password),r['id']))
+  c.execute('DELETE FROM passkeys WHERE user_id=?',(r['id'],))
  else:c.execute('INSERT INTO users(username,password_hash) VALUES(?,?)',(username,pwd.hash(password)))
  c.commit();c.close();_login_fails.clear()
  print('CARACAL Fleet','changed' if r else 'created','the web administrator',username,flush=True)
@@ -2229,7 +2526,7 @@ def fleet_notify_log(req:Request,limit:int=100):
  _fleet_auth(req);limit=max(1,min(200,limit))
  history=rows('SELECT id,source,title,message,level,priority,created,shown_at,done FROM notifications WHERE done>0 ORDER BY id DESC LIMIT ?',(limit,))
  return {'history':history,'history_count':rows('SELECT COUNT(*) AS n FROM notifications WHERE done>0')[0]['n'],
-  'audit':rows('SELECT * FROM notify_audit ORDER BY id DESC LIMIT ?',(limit,)),'audit_count':rows('SELECT COUNT(*) AS n FROM notify_audit')[0]['n']}
+  'audit':_audit_entries(rows('SELECT * FROM notify_audit ORDER BY id DESC LIMIT ?',(limit,)),'en'),'audit_count':rows('SELECT COUNT(*) AS n FROM notify_audit')[0]['n']}
 @app.post('/api/fleet/v1/notify/history/clear')
 def fleet_notify_history_clear(req:Request):_fleet_auth(req);return notify_history_clear(req,_FLEET_ACTOR)
 @app.post('/api/fleet/v1/notify/audit/clear')
@@ -2285,11 +2582,19 @@ def _layout_value(v):
   out[zone]={size:max(lo,min(hi,n)),'widget':widget}
   if zone=='side':out[zone]['position']='left' if z.get('position')=='left' else 'right'
  return out
-def _player_settings():return {'web_dark':_web_dark(),'layout':_layout()}
+def _screen_lang():
+ # the language of the device's own texts on the TV (an empty playlist, a page that did not load); follows the administration
+ r=rows("SELECT value FROM player_settings WHERE key='lang'");return r[0]['value'] if r and r[0]['value'] in ('cs','en') else 'en'
+@app.get('/api/player/lang')
+def player_lang(req:Request):_local_only(req);return {'lang':_screen_lang()}
+def _player_settings():return {'web_dark':_web_dark(),'layout':_layout(),'lang':_screen_lang()}
 def _save_player_settings(d):
  if not isinstance(d,dict):raise HTTPException(400,'Expected a JSON object')
  if 'web_dark' in d:
   c=con();c.execute("INSERT OR REPLACE INTO player_settings(key,value) VALUES('web_dark',?)",(_dark_value(d['web_dark'],False),));c.commit();c.close()
+ if 'lang' in d:
+  if d['lang'] not in ('cs','en'):raise HTTPException(400,'Neznámý jazyk')
+  c=con();c.execute("INSERT OR REPLACE INTO player_settings(key,value) VALUES('lang',?)",(d['lang'],));c.commit();c.close()
  if 'layout' in d:
   c=con();c.execute("INSERT OR REPLACE INTO player_settings(key,value) VALUES('layout',?)",(json.dumps(_layout_value(d['layout'])),));c.commit();c.close()
  return _player_settings()
@@ -2512,7 +2817,7 @@ def _onvif_call(url, body, username='', password='', timeout=8):
     request = urllib.request.Request(url, data=envelope.encode(), headers={'Content-Type': 'application/soap+xml; charset=utf-8'})
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            return _xml.fromstring(response.read())
+            return _xml.fromstring(response.read(_FEED_MAX))
     except urllib.error.HTTPError as e:
         raise HTTPException(401 if e.code in (400, 401) else 502, 'Kamera odmítla přihlášení (ONVIF)' if e.code in (400, 401) else f'ONVIF: HTTP {e.code}')
     except Exception as e:
@@ -2540,12 +2845,14 @@ _ONVIF_PROFILES_MAX = 64
 def onvif_streams(host, port=80, username='', password='', xaddr=''):
     """The stream addresses of an ONVIF camera: [{name, url}] for each of its media profiles."""
     host, port = _host_port(host, port)
-    device = xaddr if str(xaddr).startswith('http') else f'http://{host}:{port}/onvif/device_service'
+    device = xaddr if str(xaddr).lower().startswith(('http://', 'https://')) else f'http://{host}:{port}/onvif/device_service'
     media = device
     caps = _onvif_call(device, f'<GetCapabilities xmlns="{_ONVIF_DEVICE}"><Category>Media</Category></GetCapabilities>', username, password)
     found = caps.find('.//{*}Media/{*}XAddr')
     if found is not None and found.text:
         media = found.text.strip()
+        if not media.lower().startswith(('http://', 'https://')):   # urllib would also open file: and ftp:
+            raise HTTPException(502, 'Kamera vrátila neplatnou adresu (ONVIF)')
     profiles = _onvif_call(media, f'<GetProfiles xmlns="{_ONVIF_MEDIA}"/>', username, password)
     out = []
     for p in profiles.findall('.//{*}Profiles')[:_ONVIF_PROFILES_MAX]:   # an NVR has two or three per channel
@@ -2730,6 +3037,7 @@ def _takeover():
     return t
 
 
+@_state_change
 def _takeover_end():
     state = _cc2_read()
     if state.pop('takeover', None) is not None:
@@ -2766,7 +3074,8 @@ def fleet_takeover_end(req: Request):
 
 @app.get('/api/player/takeover')
 def player_takeover():
-    return _takeover() or {}
+    t = _takeover()
+    return {**t, 'lang': _screen_lang()} if t else {}
 
 
 @app.get('/takeover', response_class=HTMLResponse)
@@ -2929,8 +3238,9 @@ def widgets_page():
 
 @app.get('/api/widgets/feed')
 async def widget_feed(req: Request, url: str = ''):
-    # the player's browser on this device, or a signed-in administrator (preview)
-    if not req.client or req.client.host not in ('127.0.0.1', '::1'):
+    # the player's browser on this device (its cookie), or a signed-in administrator (preview). The loopback address
+    # alone is not enough: through a reverse proxy on this device anybody could read addresses of the internal network
+    if not _player_browser(req):
         auth(req)
     return {'text': await asyncio.to_thread(_fetch_feed, url)}
 

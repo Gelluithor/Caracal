@@ -9,7 +9,7 @@ const store = {
   set(k, v) { try { if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch (e) { /* storage blocked */ } },
 };
 const S = {
-  lang: store.get('caracal-language') === 'en' ? 'en' : 'cs', setup: false,
+  lang: store.get('caracal-language') === 'cs' ? 'cs' : 'en', setup: false,
   view: 'dash', tab: '', system: null, status: null, assets: [], options: [], profiles: [], ok: true,
   open: new Set(), openScale: new Set(), newToken: null, editor: null, picture: null,
 };
@@ -79,7 +79,7 @@ const icon = (n, cls = '') => `<svg class="ic ${cls}" viewBox="0 0 24 24" aria-h
 // ------------------------------------------------------------------ API, toasts, dialogs
 
 async function api(url, o = {}) {
-  const opts = { method: o.method || (o.json || o.form ? 'POST' : 'GET'), headers: {} };
+  const opts = { method: o.method || (o.json || o.form ? 'POST' : 'GET'), headers: { 'X-Lang': S.lang } };
   if (o.json !== undefined) { opts.body = JSON.stringify(o.json); opts.headers['Content-Type'] = 'application/json'; }
   if (o.form) opts.body = o.form;
   const r = await fetch(url, opts);
@@ -154,10 +154,10 @@ function applyStatic() {
   $$('[data-lang]').forEach(b => b.classList.toggle('active', b.dataset.lang === S.lang));
 }
 function setLang(l) {
-  S.lang = l === 'en' ? 'en' : 'cs';
+  S.lang = l === 'cs' ? 'cs' : 'en';
   store.set('caracal-language', S.lang);
   applyStatic();
-  if (!$('#app').hidden) { buildChrome(); render(true); } else loginTexts();
+  if (!$('#app').hidden) { api('/api/player/settings', { method: 'PUT', json: { lang: S.lang } }).catch(() => {}); buildChrome(); render(true); } else loginTexts();
 }
 const themePref = () => { const t = store.get('caracal-theme'); return t === 'light' || t === 'dark' ? t : 'auto'; };
 function applyTheme() {
@@ -174,15 +174,49 @@ async function loginTexts() {
   $('#loginTitle').textContent = S.setup ? T('Vytvořte účet správce', 'Create the administrator') : T('Přihlášení', 'Sign in');
   $('#loginSub').textContent = S.setup ? T('První spuštění: tento účet spravuje obrazovku. Heslo musí mít nejméně 10 znaků.', 'First start: this account manages the screen. The password needs at least 10 characters.')
     : T('Správa obrazovky CARACAL', 'Administration of this CARACAL screen');
+  const keys = !S.setup && S.passkeys && !Passkey.problem();
+  $('#passkeyBtn').hidden = $('#passkeyOr').hidden = !keys;
+  $('#passkeyBtn').innerHTML = `${icon('key')}<span>${T('Přihlásit se přístupovým klíčem', 'Sign in with a passkey')}</span>`;
+  $('#loginForm [name=password]').autocomplete = S.setup ? 'new-password' : 'current-password';
+  codeTexts();
 }
 async function showLogin() {
-  try { S.setup = (await api('/api/setup-status')).needed; } catch (e) { S.setup = false; }
+  try { const st = await api('/api/setup-status'); S.setup = st.needed; S.passkeys = st.passkeys; } catch (e) { S.setup = false; }
   $('#app').hidden = true;
   $('#login').hidden = false;
   loginTexts();
   applyStatic();
   $('#loginForm [name=username]').focus();
 }
+const LOGIN_ERRORS = {
+  invalid_totp: ['Kód nesouhlasí. Zkuste ten, který aplikace ukazuje teď.', 'The code is not right. Try the one the app shows now.'],
+  passkey_host: ['Přístupové klíče fungují jen na adrese s názvem (ne na IP adrese) a přes HTTPS.', 'Passkeys work only at an address with a name (not an IP address) and over HTTPS.'],
+};
+const loginError = e => (LOGIN_ERRORS[e.message] ? T(...LOGIN_ERRORS[e.message]) : e.name === 'NotAllowedError' ? T('Přihlášení klíčem bylo zrušeno nebo vypršel čas.', 'The passkey sign-in was cancelled or timed out.') : e.message);
+let recovery = false;
+const otp = OtpField($('#loginOtp'), () => $('#codeForm').requestSubmit());
+function codeTexts() {
+  $('#codeMark').innerHTML = icon('shield');
+  $('#codeTitle').textContent = recovery ? T('Záložní kód', 'Recovery code') : T('Ověření ve dvou krocích', 'Two-step verification');
+  $('#codeSub').textContent = recovery ? T('Zadejte jeden z kódů, které jste si uložili při zapnutí. Každý funguje jen jednou.', 'Enter one of the codes you saved when you turned it on. Each works only once.')
+    : T('Zadejte šestimístný kód z ověřovací aplikace.', 'Enter the six-digit code from your authenticator app.');
+  $('#codeBack').textContent = T('← Zpět', '← Back');
+  $('#codeSwitch').textContent = recovery ? T('Použít kód z aplikace', 'Use the code from the app') : T('Nemám telefon', "I don't have my phone");
+  $('#loginOtp').hidden = recovery;
+  $('#recoveryRow').hidden = !recovery;
+}
+function showCode(on) {
+  $('#loginForm').hidden = on;
+  $('#codeForm').hidden = !on;
+  $('#codeError').textContent = '';
+  recovery = false;
+  otp.clear();
+  $('#codeForm').recovery.value = '';
+  codeTexts();
+  if (on) otp.focus();
+}
+$('#codeBack').onclick = () => { showCode(false); $('#loginForm [name=password]').focus(); };
+$('#codeSwitch').onclick = () => { recovery = !recovery; $('#codeError').textContent = ''; codeTexts(); if (recovery) $('#codeForm').recovery.focus(); else otp.focus(); };
 $('#loginForm').onsubmit = async e => {
   e.preventDefault();
   const btn = $('#loginBtn');
@@ -190,8 +224,39 @@ $('#loginForm').onsubmit = async e => {
   $('#loginError').textContent = '';
   try {
     await api(S.setup ? '/api/setup' : '/api/login', { form: new FormData(e.target) });
+    e.target.password.value = '';
     await showApp();
-  } catch (err) { $('#loginError').textContent = err.message; }
+  } catch (err) {
+    if (err.message === 'totp_required') showCode(true);
+    else $('#loginError').textContent = loginError(err);
+  } finally { btn.classList.remove('busy'); }
+};
+$('#codeForm').onsubmit = async e => {
+  e.preventDefault();
+  const code = recovery ? e.target.recovery.value.trim() : otp.value(), btn = $('#codeBtn');
+  if (!code || btn.classList.contains('busy')) return;
+  const fd = new FormData($('#loginForm'));
+  fd.set('code', code);
+  btn.classList.add('busy'); $('#loginOtp').classList.add('busy'); $('#codeError').textContent = '';
+  try {
+    await api('/api/login', { form: fd });
+    $('#loginForm').password.value = '';
+    showCode(false);
+    await showApp();
+  } catch (err) {
+    $('#codeError').textContent = loginError(err);
+    if (!recovery) { otp.clear(); otp.bad(); otp.focus(); }
+  } finally { btn.classList.remove('busy'); $('#loginOtp').classList.remove('busy'); }
+};
+$('#passkeyBtn').onclick = async () => {
+  const btn = $('#passkeyBtn');
+  $('#loginError').textContent = '';
+  btn.classList.add('busy');
+  try {
+    const begun = await api('/api/login/passkey/begin', { method: 'POST' });
+    await api('/api/login/passkey', { json: { key: begun.key, response: await Passkey.get(begun.options) } });
+    await showApp();
+  } catch (err) { $('#loginError').textContent = loginError(err); }
   finally { btn.classList.remove('busy'); }
 };
 
@@ -205,10 +270,12 @@ function buildChrome() {
   $('#menuBtn').innerHTML = icon('menu');
   $('#menuBtn').setAttribute('aria-label', T('Menu', 'Menu'));
   $('#topActions').innerHTML = `<span class="live-dot ${S.ok ? 'ok' : 'bad'}" id="liveDot" title="${S.ok ? T('Zařízení odpovídá', 'The device answers') : T('Zařízení neodpovídá', 'The device does not answer')}"></span>
+    <button class="icon-btn" data-do="palette" title="${T('Hledat', 'Search')} (${/Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl'} K)" aria-label="${T('Hledat', 'Search')}">${icon('search')}</button>
     <button class="icon-btn" data-do="refresh" title="${T('Obnovit', 'Refresh')}" aria-label="${T('Obnovit', 'Refresh')}">${icon('refresh')}</button>
     <div class="menu"><button class="icon-btn bordered" data-do="menu" aria-haspopup="menu" title="${T('Další', 'More')}" aria-label="${T('Další', 'More')}">${icon('more')}</button>
       <div class="menu-pop" role="menu" hidden>
         <button class="mi" data-do="restartPlayer">${icon('restart')}${T('Restart přehrávače', 'Restart player')}</button>
+        <button class="mi" data-do="account">${icon('shield')}${T('Účet a zabezpečení', 'Account and security')}</button>
         <button class="mi" data-do="help">${icon('help')}${T('Nápověda', 'Help')}</button>
         <button class="mi" data-do="logout">${icon('logout')}${T('Odhlásit', 'Sign out')}</button><hr>
         <button class="mi danger" data-do="reboot">${icon('power')}${T('Restartovat zařízení', 'Restart the device')}</button>
@@ -798,6 +865,7 @@ VIEWS.playlist = async (root, changed) => {
         <small>${T('Platí pro všechny weby a dashboardy Grafany, u položky jde nastavit jinak.', 'Applies to every website and Grafana dashboard; an item can have its own choice.')}</small></span>
         <select id="webDark" style="width:auto;min-width:220px">${DARK_MODES().map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}</select></div>
         <small class="muted" id="webDarkHint"></small></section>
+      <section class="card" id="zonesCard" hidden></section>
       <p class="muted" style="font-size:13px">${T('Pořadí změníte přetažením za úchyt vlevo.', 'Drag the handle on the left to change the order.')}</p>`;
   }
   drawPlaylist();
@@ -814,7 +882,8 @@ const darkHint = v => ({
 async function bindWebDark() {
   const sel = $('#webDark');
   if (!sel) return;
-  try { S.webDark = (await api('/api/player/settings')).web_dark; } catch { return; }
+  try { const ps = await api('/api/player/settings'); S.webDark = ps.web_dark; S.layout = ps.layout || {}; } catch { return; }
+  drawZones();
   $('#darkCard').hidden = false;
   sel.value = S.webDark;
   $('#webDarkHint').textContent = darkHint(S.webDark);
@@ -945,7 +1014,10 @@ const layoutSvg = (l, mark = -1) => `<svg viewBox="-1 -1 26 18" class="layout-sv
 const layoutName = l => (MULTI_LAYOUTS().find(x => x[0] === l) || [, , l])[2];
 const WIDGET_PREFIX = 'caracal-widget:';
 const isWidget = src => String(src || '').startsWith(WIDGET_PREFIX);
-const WIDGETS = () => [['clock', T('Hodiny', 'Clock'), ''], ['weather', T('Počasí', 'Weather'), 'city'], ['rss', T('Zprávy z RSS', 'News from RSS'), 'url'], ['text', T('Text', 'Text'), 'text']];
+const WIDGETS = () => [['clock', T('Hodiny', 'Clock'), ''], ['weather', T('Počasí', 'Weather'), 'city'], ['rss', T('Zprávy z RSS', 'News from RSS'), 'url'], ['text', T('Text', 'Text'), 'text'],
+  ['calendar', T('Kalendář (ICS)', 'Calendar (ICS)'), 'url'], ['room', T('Zasedačka (ICS)', 'Meeting room (ICS)'), 'url'], ['table', T('Tabulka (CSV)', 'Table (CSV)'), 'url'], ['qr', T('QR kód', 'QR code'), 'url']];
+const widgetHint = (type, param) => ({ calendar: 'https://…/calendar.ics', room: 'https://…/room.ics', table: 'https://…/table.csv', qr: 'https://www.example.com', rss: 'https://…/rss' }[type]
+  || { city: T('Praha', 'Prague'), text: T('Vítejte', 'Welcome') }[param] || '');
 const widgetParams = src => new URLSearchParams(String(src || '').slice(WIDGET_PREFIX.length));
 const widgetName = src => (WIDGETS().find(w => w[0] === widgetParams(src).get('type')) || [, T('Widget', 'Widget')])[1];
 function multiCfg(a) {
@@ -973,7 +1045,7 @@ function readCells(form, n, old = []) {
   return Array.from({ length: n }, (_, i) => {
     const kind = form.querySelector(`[name="kind${i}"]:checked`).value, keep = old[i] || {};
     if (kind === 'widget') {
-      const type = form[`wtype${i}`].value, param = (WIDGETS().find(w => w[0] === type) || [])[2], q = new URLSearchParams({ type });
+      const type = form[`wtype${i}`].value, param = (WIDGETS().find(w => w[0] === type) || [])[2], q = new URLSearchParams({ type, lang: widgetParams(keep.source).get('lang') || S.lang });
       if (param) q.set(param, form[`wparam${i}`].value.trim());
       return { source: WIDGET_PREFIX + q.toString() };
     }
@@ -1024,7 +1096,7 @@ function syncCells(form) {
     const w = WIDGETS().find(x => x[0] === fs.querySelector(`[name="wtype${i}"]`).value) || [];
     const param = $('[data-wparam]', fs), input = fs.querySelector(`[name="wparam${i}"]`);
     param.hidden = !w[2];
-    input.placeholder = { city: T('Praha', 'Prague'), url: 'https://…/rss', text: T('Vítejte', 'Welcome') }[w[2]] || '';
+    input.placeholder = widgetHint(w[0], w[2]);
     fs.querySelector(`[name="url${i}"]`).required = kind === 'web';
   });
 }
@@ -1412,6 +1484,7 @@ Object.assign(ACT, {
         <div class="row2"><label>${T('Úroveň', 'Level')}<select name="level">${opts(LEVELS.map(l => l.slice(0, 3)), 'info')}</select></label>
         <label>${T('Doba zobrazení (s)', 'Display time (s)')}<input name="duration" type="number" min="3" max="120" placeholder="${T('výchozí', 'default')}"></label></div>
         <div class="row3"><label>${T('Zvuk', 'Sound')}<select name="sound">${opts([['', 'Podle nastavení', 'By the settings'], ['1', 'Zahrát', 'Play'], ['0', 'Bez zvuku', 'Silent']], '')}</select></label>
+        <label>${T('Přečíst nahlas', 'Read aloud')}<select name="speak">${opts([['', 'Podle nastavení', 'By the settings'], ['1', 'Ano', 'Yes'], ['0', 'Ne', 'No']], '')}</select></label>
         <label>${T('Obrázek', 'Picture')}<select name="image">${opts([['', 'Podle vzhledu', 'As in the look'], ['none', 'Bez obrázku', 'No picture'], ['left', 'Vlevo', 'Left'], ['right', 'Vpravo', 'Right'], ['top', 'Nahoře', 'Top'], ['bottom', 'Dole', 'Bottom'], ['background', 'Jako pozadí', 'As background']], '')}</select></label>
         <label>${T('Velikost obrázku (%)', 'Picture size (%)')}<input name="image_size" type="number" min="10" max="60" step="5" placeholder="${T('podle vzhledu', 'as in the look')}"></label></div></div>`,
       submit: T('Poslat', 'Send'),
@@ -1469,8 +1542,28 @@ Object.assign(ACT, {
   lookDefault() { if (S.editor) S.editor.set(NotifyStyle.DEFAULT); },
 });
 
+const SPEECH = [['off', 'Žádná', 'None'], ['critical', 'Jen kritická', 'Only critical'], ['warning', 'Varování a kritická', 'Warnings and critical'], ['all', 'Všechna', 'All']];
+// the natural voice is a download of about 60 MB per language: offered only when it is chosen
+function drawVoice() {
+  const el = $('#voiceState'), form = $('#ntfSettings');
+  if (!el || !form || !S.voices) return;
+  const v = S.voices.languages.find(l => l.lang === form.speech_lang.value);
+  if (form.speech.value === 'off' || form.speech_voice.value !== 'natural' || !v) { el.innerHTML = ''; return; }
+  const mb = n => Math.round((n || 0) / 1048576);
+  el.innerHTML = !S.voices.natural ? `<div class="note warn">${T('Přirozený hlas tahle instalace neumí, čte základní.', 'This installation cannot use the natural voice, the basic one reads.')}</div>`
+    : v.state === 'running' ? `<div class="note">${T('Stahuje se hlas', 'Downloading the voice')}… ${mb(v.done)} / ${mb(v.total)} MB</div>`
+      : v.installed ? `<div class="note ok"><div>${icon('check')} ${T('Přirozený hlas je připravený.', 'The natural voice is ready.')} <button type="button" class="link" data-do="voiceRemove" data-lang-code="${v.lang}">${T('Smazat', 'Delete')}</button></div></div>`
+        : `<div class="note"><div>${v.state === 'error' ? `<b>${T('Stažení se nepovedlo', 'The download failed')}:</b> ${esc(v.error)}<br>` : ''}${T('Hlas pro tento jazyk zatím není stažený (asi 60 MB). Do té doby čte základní hlas.', 'The voice for this language is not downloaded yet (about 60 MB). Until then the basic one reads.')}
+          <button type="button" class="btn sm" data-do="voiceGet" data-lang-code="${v.lang}">${icon('upload')}${T('Stáhnout hlas', 'Download the voice')}</button></div></div>`;
+  if (v.state === 'running') { clearTimeout(S.voiceTimer); S.voiceTimer = setTimeout(async () => { if (!$('#voiceState')) return; S.voices = await api('/api/notify/speech').catch(() => S.voices); drawVoice(); }, 1200); }
+}
+Object.assign(ACT, {
+  async voiceGet(b) { S.voices = await api('/api/notify/speech/voices/' + b.dataset.langCode, { method: 'POST' }); drawVoice(); },
+  async voiceRemove(b) { S.voices = await api('/api/notify/speech/voices/' + b.dataset.langCode, { method: 'DELETE' }); drawVoice(); },
+});
 async function settingsTab(body) {
-  const [s, sounds] = await Promise.all([api('/api/notify/settings'), api('/api/notify/sounds').catch(() => ({}))]);
+  const [s, sounds, voices] = await Promise.all([api('/api/notify/settings'), api('/api/notify/sounds').catch(() => ({})), api('/api/notify/speech').catch(() => null)]);
+  S.voices = voices;
   const num = (name, min, max, step = 1) => `<input name="${name}" type="number" min="${min}" max="${max}" step="${step}" value="${esc(s[name])}" required>`;
   body.innerHTML = `<section class="card"><div class="card-head"><h2>${icon('bell')}${T('Nastavení', 'Settings')}</h2></div>
     <form class="form" id="ntfSettings">
@@ -1483,6 +1576,15 @@ async function settingsTab(body) {
         <label>${T('Zvukový výstup (ALSA)', 'Sound output (ALSA)')}<input name="sound_device" value="${esc(s.sound_device || '')}" placeholder="${T('prázdné = výchozí', 'empty = default')}"></label></div>
       <div class="row3"><label>${T('Během promítání (cast) ukazovat', 'During a cast show')}<select name="cast">${opts(CAST_NTF, s.cast || 'critical')}</select></label></div>
       <p class="hint">${T('Kritická oznámení zůstávají nejméně 15 s. Zvuk hraje zařízení přes HDMI nebo zvukový výstup, pro každou úroveň jinou znělkou; hlasitost 0 % obrazovku ztlumí. Plná fronta zahodí nejstarší méně důležité oznámení, oznámení se stejným klíčem (key) se nahrazují.', 'Critical notifications stay at least 15 s. The device plays the sound through HDMI or its audio output, with a different chime per level; volume 0 % mutes the screen. A full queue drops the oldest less important notification; notifications with the same key replace each other.')}</p>
+      <fieldset class="zone-box"><legend>${T('Předčítání nahlas', 'Read aloud')}</legend>
+        <div class="row3"><label>${T('Která oznámení číst', 'Which notifications to read')}<select name="speech">${opts(SPEECH, s.speech)}</select></label>
+          <label>${T('Jazyk', 'Language')}<select name="speech_lang">${((voices || {}).languages || []).map(l => `<option value="${l.lang}" ${l.lang === s.speech_lang ? 'selected' : ''}>${esc(l.name)}</option>`).join('')}</select></label>
+          <label>${T('Hlas', 'Voice')}<select name="speech_voice">${opts([['basic', 'Základní (robotický)', 'Basic (robotic)'], ['natural', 'Přirozený', 'Natural']], s.speech_voice)}</select></label></div>
+        <div id="voiceState"></div>
+        <small class="hint">${T('Zařízení přečte po znělce nadpis a text oznámení. Hlas vzniká přímo v zařízení, nic se neposílá na internet.', 'After the chime the device reads the title and the text. The voice is made on the device, nothing is sent to the internet.')}</small></fieldset>
+      <fieldset class="zone-box"><legend>${T('Tichý režim', 'Quiet hours')}</legend>
+        <label class="check"><input type="checkbox" class="switch" name="quiet" ${s.quiet_from ? 'checked' : ''}>${T('V noci hrát a číst jen kritická oznámení', 'At night only critical notifications make a sound')}</label>
+        <div class="row2" id="quietTimes"><label>${T('Od', 'From')}<input type="time" name="quiet_from" value="${esc(s.quiet_from || '22:00')}"></label><label>${T('Do', 'To')}<input type="time" name="quiet_to" value="${esc(s.quiet_to || '06:00')}"></label></div></fieldset>
       <div class="form-actions"><button class="btn primary">${T('Uložit nastavení', 'Save settings')}</button></div></form></section>
     <section class="card flush"><div class="toolbar"><h2 class="grow">${icon('sound')}${T('Vlastní zvuky', 'Custom sounds')}</h2></div>
       <p class="card-intro" style="padding-top:12px">${T('Pro každou úroveň jde nahrát vlastní MP3 (nejvýš 5 MB); obrazovka přehraje nejvýš 15 s s hlasitostí z nastavení. Bez souboru hraje vygenerovaná znělka.', 'For each level you can upload your own MP3 (at most 5 MB); the screen plays at most 15 s with the volume of the settings. Without a file the generated chime plays.')}</p>
@@ -1494,13 +1596,18 @@ async function settingsTab(body) {
     const f = new FormData(e.target), btn = $('button.primary', e.target);
     btn.classList.add('busy');
     try {
-      const body = { enabled: !!f.get('enabled'), position: f.get('position'), sound: f.get('sound'), cast: f.get('cast'), sound_device: f.get('sound_device').trim() };
+      const body = { enabled: !!f.get('enabled'), position: f.get('position'), sound: f.get('sound'), cast: f.get('cast'), sound_device: f.get('sound_device').trim(),
+        speech: f.get('speech'), speech_lang: f.get('speech_lang') || s.speech_lang, speech_voice: f.get('speech_voice'),
+        quiet_from: f.get('quiet') ? f.get('quiet_from') : '', quiet_to: f.get('quiet') ? f.get('quiet_to') : '', quiet_tz: Intl.DateTimeFormat().resolvedOptions().timeZone || '' };
       for (const k of ['duration', 'scale', 'volume', 'max_queue', 'history_max', 'history_days']) body[k] = Number(f.get(k));
       await api('/api/notify/settings', { method: 'PUT', json: body });
       toast(T('Nastavení oznámení uloženo', 'Notification settings saved'));
     } catch (err) { fail(err); }
     finally { btn.classList.remove('busy'); }
   };
+  const form = $('#ntfSettings'), sync = () => { $('#quietTimes').hidden = !form.quiet.checked; drawVoice(); };
+  form.quiet.onchange = form.speech_lang.onchange = form.speech_voice.onchange = form.speech.onchange = sync;
+  sync();
   $$('[data-sound]', body).forEach(inp => {
     inp.onchange = async () => {
       const file = inp.files[0];
@@ -1718,6 +1825,198 @@ ACT.auditClear = async () => {
 };
 
 // ------------------------------------------------------------------ start
+
+// ------------------------------------------------------------------ permanent widgets next to the playlist
+
+const zoneName = q => { const p = new URLSearchParams(q || ''); return p.get('type') === 'ticker' ? T('Běžící text', 'Running text') : (WIDGETS().find(w => w[0] === p.get('type')) || [, T('Widget', 'Widget')])[1]; };
+function zonesPic(l) {
+  const s = l.side, t = l.ticker, th = t ? t.height : 0, left = s && s.position === 'left';
+  const box = (x, y, w, h, cls = '') => `<i class="${cls}" style="left:calc(${x}% + 1px);top:calc(${y}% + 1px);width:calc(${w}% - 2px);height:calc(${h}% - 2px)"></i>`;
+  return `<span class="zones-pic" aria-hidden="true">${box(left ? s.width : 0, 0, 100 - (s ? s.width : 0), 100 - th, 'main')}${s ? box(left ? 0 : 100 - s.width, 0, s.width, 100 - th) : ''}${t ? box(0, 100 - th, 100, th) : ''}</span>`;
+}
+function drawZones() {
+  const el = $('#zonesCard'), l = S.layout || {};
+  if (!el) return;
+  el.hidden = false;
+  const on = [l.side && `${T('panel', 'panel')}: ${zoneName(l.side.widget)}`, l.ticker && `${T('spodní lišta', 'bottom bar')}: ${zoneName(l.ticker.widget)}`].filter(Boolean);
+  el.innerHTML = `<div class="setting"><span class="zones-row" style="display:flex">${zonesPic(l)}<span><b>${T('Stálé widgety', 'Permanent widgets')}</b>
+    <small>${on.length ? esc(on.join(' · ')) : T('Hodiny, počasí, zprávy nebo běžící text, které zůstávají na obrazovce vedle playlistu.', 'A clock, the weather, news or a running text that stay on the screen next to the playlist.')}</small></span></span>
+    <button class="btn" data-do="zones">${icon('widget')}${on.length ? T('Upravit', 'Edit') : T('Nastavit', 'Set up')}</button></div>`;
+}
+ACT.zones = () => {
+  const l = S.layout || {}, side = l.side || {}, tick = l.ticker || {}, sq = new URLSearchParams(side.widget || 'type=clock'), tq = new URLSearchParams(tick.widget || '');
+  const read = form => {
+    const out = {};
+    if (form.side_on.checked) {
+      const w = WIDGETS().find(x => x[0] === form.side_type.value), same = sq.get('type') === w[0], q = same ? new URLSearchParams(sq) : new URLSearchParams({ type: w[0] });
+      if (w[2]) q.set(w[2], form.side_param.value.trim());
+      if (form.side_title.value.trim()) q.set('title', form.side_title.value.trim()); else q.delete('title');
+      if (!q.get('lang')) q.set('lang', same ? 'cs' : S.lang);
+      out.side = { width: Number(form.side_width.value), position: form.side_position.value, widget: q.toString() };
+    }
+    if (form.tick_on.checked) {
+      const q = new URLSearchParams(tq.get('type') === 'ticker' ? tq : { type: 'ticker' });
+      for (const [k, v] of [['text', form.tick_text.value.trim()], ['url', form.tick_url.value.trim()]]) if (v) q.set(k, v); else q.delete(k);
+      out.ticker = { height: Number(form.tick_height.value), widget: q.toString() };
+    }
+    return out;
+  };
+  modal({
+    title: T('Stálé widgety', 'Permanent widgets'),
+    body: `<div class="form"><div class="zones-row"><span id="zonePic"></span><p class="muted">${T('Playlist se přehrává ve zbytku obrazovky. Změna obrazovku na pár sekund restartuje.', 'The playlist plays in the rest of the screen. A change restarts the screen for a few seconds.')}</p></div>
+      <label class="check"><input type="checkbox" class="switch" name="side_on" ${l.side ? 'checked' : ''}>${T('Panel na boku', 'A panel at the side')}</label>
+      <div class="zone-box" data-zone="side"><div class="row2"><label>${T('Strana', 'Side')}<select name="side_position">${opts([['right', 'Vpravo', 'Right'], ['left', 'Vlevo', 'Left']], side.position || 'right')}</select></label>
+          <label>${T('Šířka', 'Width')} <output></output><input type="range" name="side_width" min="15" max="40" value="${side.width || 25}"></label></div>
+        <div class="row2"><label>${T('Widget', 'Widget')}<select name="side_type">${WIDGETS().map(([v, n]) => `<option value="${v}" ${v === sq.get('type') ? 'selected' : ''}>${n}</option>`).join('')}</select></label>
+          <label>${T('Nadpis (nepovinný)', 'Title (optional)')}<input name="side_title" maxlength="80" value="${esc(sq.get('title') || '')}"></label></div>
+        <label id="sideParam"><span></span><input name="side_param" maxlength="1500" value="${esc(sq.get('city') || sq.get('url') || sq.get('text') || '')}"></label></div>
+      <label class="check"><input type="checkbox" class="switch" name="tick_on" ${l.ticker ? 'checked' : ''}>${T('Lišta dole s běžícím textem', 'A bar at the bottom with a running text')}</label>
+      <div class="zone-box" data-zone="tick"><label>${T('Výška', 'Height')} <output></output><input type="range" name="tick_height" min="5" max="25" value="${tick.height || 8}"></label>
+        <label>${T('Text (každý řádek je jedna zpráva)', 'Text (every line is one message)')}<textarea name="tick_text" rows="3" maxlength="1500">${esc(tq.get('text') || '')}</textarea></label>
+        <label>${T('Zprávy z RSS (nepovinné)', 'News from RSS (optional)')}<input name="tick_url" type="url" placeholder="https://…/rss" value="${esc(tq.get('url') || '')}"></label></div></div>`,
+    onOpen: form => {
+      const sync = () => {
+        $('[data-zone="side"]', form).hidden = !form.side_on.checked;
+        $('[data-zone="tick"]', form).hidden = !form.tick_on.checked;
+        const w = WIDGETS().find(x => x[0] === form.side_type.value);
+        $('#sideParam').hidden = !w[2];
+        $('#sideParam span').textContent = { city: T('Město', 'City'), url: T('Adresa', 'Address'), text: T('Text', 'Text') }[w[2]] || '';
+        form.side_param.placeholder = widgetHint(w[0], w[2]);
+        form.side_param.required = form.side_on.checked && !!w[2];
+        $$('input[type=range]', form).forEach(r => { r.parentElement.querySelector('output').textContent = r.value + ' %'; });
+        $('#zonePic').innerHTML = zonesPic(read(form));
+      };
+      form.addEventListener('input', sync);
+      form.side_type.addEventListener('change', () => { form.side_param.value = ''; });
+      sync();
+    },
+    onSubmit: async (f, form) => {
+      if (form.tick_on.checked && !form.tick_text.value.trim() && !form.tick_url.value.trim()) throw new Error(T('Napište text lišty nebo adresu RSS.', 'Write the text of the bar or an RSS address.'));
+      S.layout = (await api('/api/player/settings', { method: 'PUT', json: { layout: read(form) } })).layout;
+      toast(T('Uloženo, obrazovka se přeskládá', 'Saved, the screen rearranges itself'));
+      drawZones();
+    },
+  });
+};
+
+// ------------------------------------------------------------------ the account: password, second step, passkeys
+
+const PASSKEY_WHY = {
+  https: ['Přístupové klíče prohlížeč dovolí jen přes HTTPS. Otevřete administraci přes reverzní proxy s certifikátem a názvem, třeba https://tv.firma.cz.', 'Browsers allow passkeys only over HTTPS. Open the administration through a reverse proxy with a certificate and a name, such as https://tv.example.com.'],
+  ip: ['Přístupový klíč patří k názvu, ne k IP adrese. Otevřete administraci pod názvem, třeba https://tv.firma.cz.', 'A passkey belongs to a name, not to an IP address. Open the administration under a name, such as https://tv.example.com.'],
+  browser: ['Tenhle prohlížeč přístupové klíče neumí.', 'This browser does not support passkeys.'],
+};
+const passwordField = () => `<label>${T('Současné heslo', 'Current password')}<input type="password" name="password" autocomplete="current-password" required></label>`;
+ACT.account = async () => {
+  closeMenus();
+  const a = await api('/api/account'), why = Passkey.problem();
+  modal({
+    title: T('Účet a zabezpečení', 'Account and security'),
+    body: `<div class="setting"><span><b>${esc(a.username)}</b><small>${T('Správce této obrazovky', 'Administrator of this screen')}</small></span><button type="button" class="btn sm" data-do="accPassword">${T('Změnit heslo', 'Change password')}</button></div>
+      <div class="setting"><span><b>${T('Ověření ve dvou krocích', 'Two-step verification')} ${a.totp ? `<span class="tag ok">${T('zapnuto', 'on')}</span>` : ''}</b><small>${a.totp ? T(`Zbývá záložních kódů: ${a.recovery_left}`, `Recovery codes left: ${a.recovery_left}`) : T('K heslu ještě kód z aplikace v telefonu.', 'The password and a code from an app on your phone.')}</small></span>
+        ${a.totp ? `<button type="button" class="btn sm danger" data-do="accTotpOff">${T('Vypnout', 'Turn off')}</button>` : `<button type="button" class="btn sm primary" data-do="accTotpOn">${T('Zapnout', 'Turn on')}</button>`}</div>
+      <div class="setting"><span><b>${T('Přístupové klíče', 'Passkeys')}</b><small>${T('Přihlášení bez hesla klíčem uloženým třeba v Bitwardenu, telefonu nebo na YubiKey.', 'Sign in without a password, with a key kept in Bitwarden, a phone or a YubiKey.')}</small></span>
+        <button type="button" class="btn sm" data-do="accKeyAdd" ${why ? 'disabled' : ''}>${icon('plus')}${T('Přidat klíč', 'Add a passkey')}</button></div>
+      ${why ? `<div class="note">${T(...PASSKEY_WHY[why])}</div>` : ''}
+      <ul class="list">${a.passkeys.map(k => `<li class="row"><span class="row-icon">${icon('key')}</span><div class="row-main"><b>${esc(k.name)}</b><small>${esc(k.rp_id)} · ${T('naposledy', 'last used')}: ${when(k.last_used)}</small></div>
+        <button type="button" class="icon-btn danger" data-do="accKeyDel" data-id="${k.id}" data-name="${esc(k.name)}" title="${T('Odebrat', 'Remove')}" aria-label="${T('Odebrat', 'Remove')}">${icon('trash')}</button></li>`).join('')}</ul>`,
+  });
+};
+Object.assign(ACT, {
+  accPassword() {
+    modal({ title: T('Změnit heslo', 'Change password'), body: `<div class="form">${passwordField()}<label>${T('Nové heslo (nejméně 10 znaků)', 'New password (at least 10 characters)')}<input type="password" name="new_password" minlength="10" maxlength="200" autocomplete="new-password" required></label></div>`,
+      onSubmit: async f => { await api('/api/account/password', { method: 'PUT', json: Object.fromEntries(f) }); toast(T('Heslo změněno, ostatní přihlášení skončila', 'Password changed, other sessions ended')); } });
+  },
+  async accTotpOn() {
+    const s = await api('/api/account/totp/setup', { method: 'POST' });
+    modal({
+      title: T('Zapnout ověření ve dvou krocích', 'Turn on two-step verification'), submit: T('Zapnout', 'Turn on'),
+      body: `<div class="form"><p class="muted">${T('Naskenujte kód ověřovací aplikací (Bitwarden, Aegis, Google Authenticator…) a opište šest číslic, které ukáže.', 'Scan the code with an authenticator app (Bitwarden, Aegis, Google Authenticator…) and enter the six digits it shows.')}</p>
+        <div class="totp-qr">${s.qr}</div><details><summary>${T('Zadat ručně', 'Enter by hand')}</summary>${codeBlock(s.secret)}</details>
+        <div class="otp" id="setupOtp"><input inputmode="numeric" autocomplete="one-time-code" maxlength="8" aria-label="${T('Kód z aplikace', 'Code from the app')}"><span aria-hidden="true"><i></i><i></i><i></i><b></b><i></i><i></i><i></i></span></div></div>`,
+      onOpen: form => { form._otp = OtpField($('#setupOtp'), null); form._otp.focus(); },
+      onSubmit: async (f, form) => {
+        let r;
+        try { r = await api('/api/account/totp/enable', { json: { code: form._otp.value() } }); } catch (e) { form._otp.clear(); form._otp.bad(); form._otp.focus(); throw new Error(loginError(e)); }
+        modal({ title: T('Uložte si záložní kódy', 'Save your recovery codes'), close: T('Mám je uložené', 'I have saved them'),
+          body: `<div class="form"><div class="note warn">${T('Každý kód nahradí telefon jednou. Znovu už je neuvidíte.', 'Each code replaces the phone once. You will not see them again.')}</div><ul class="recovery">${r.recovery_codes.map(c => `<li>${c}</li>`).join('')}</ul>
+            <button type="button" class="btn" id="recCopy">${icon('copy')}${T('Kopírovat všechny', 'Copy all')}</button></div>`,
+          onOpen: d => { $('#recCopy', d).onclick = () => (navigator.clipboard ? navigator.clipboard.writeText(r.recovery_codes.join('\n')) : Promise.reject()).then(() => toast(T('Zkopírováno', 'Copied')), () => toast(T('Kódy označte a zkopírujte ručně', 'Select the codes and copy them by hand'), 'err')); } });
+        return false;
+      },
+    });
+  },
+  accTotpOff() {
+    modal({ title: T('Vypnout ověření ve dvou krocích', 'Turn off two-step verification'), danger: true, submit: T('Vypnout', 'Turn off'), body: `<div class="form"><p>${T('K přihlášení pak bude stačit heslo.', 'The password alone will be enough to sign in.')}</p>${passwordField()}</div>`,
+      onSubmit: async f => { await api('/api/account/totp/disable', { json: { password: f.get('password') } }); toast(T('Vypnuto', 'Turned off')); } });
+  },
+  accKeyAdd() {
+    modal({ title: T('Přidat přístupový klíč', 'Add a passkey'), submit: T('Pokračovat', 'Continue'), body: `<div class="form"><label>${T('Název', 'Name')}<input name="name" maxlength="60" value="Bitwarden" required></label>${passwordField()}<p class="hint">${T('Prohlížeč pak nabídne, kam klíč uložit.', 'The browser then offers where to keep the key.')}</p></div>`,
+      onSubmit: async f => {
+        const begun = await api('/api/account/passkeys/begin', { json: { password: f.get('password') } });
+        let response;
+        try { response = await Passkey.create(begun.options); } catch (e) { throw new Error(e.name === 'InvalidStateError' ? T('Tenhle klíč už je přidaný.', 'This passkey is added already.') : loginError(e)); }
+        await api('/api/account/passkeys', { json: { key: begun.key, name: f.get('name'), response } });
+        S.passkeys = true;
+        toast(T('Klíč přidán. Příště se přihlásíte bez hesla.', 'Passkey added. Next time you sign in without the password.'));
+      } });
+  },
+  async accKeyDel(b) {
+    if (!await confirmBox(T(`Odebrat klíč ${esc(b.dataset.name)}?`, `Remove the passkey ${esc(b.dataset.name)}?`), { submit: T('Odebrat', 'Remove') })) return;
+    await api('/api/account/passkeys/' + b.dataset.id, { method: 'DELETE' });
+    toast(T('Klíč odebrán', 'Passkey removed'));
+  },
+});
+
+// ------------------------------------------------------------------ quick search (Ctrl/⌘ K or /): show an item, open a page, do something
+
+const norm = v => String(v ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+function paletteItems() {
+  const showNow = o => async () => { await api('/api/v6/player/control', { json: o }); toast(T('Zobrazuji na obrazovce', 'Showing on the screen')); render(); };
+  const page = h => () => { location.hash = h; };
+  return [
+    ...S.options.map(o => ({ group: T('Zobrazit na obrazovce', 'Show on the screen'), icon: o.type === 'collection' ? 'grid' : 'play', label: o.name + (o.type === 'collection' ? ` (${o.count})` : ''),
+      run: showNow(o.type === 'collection' ? { action: 'show_collection', collection_id: o.id } : { action: 'show', item_id: o.id }) })),
+    ...NAV.map(([v, ic, cs, en]) => ({ group: T('Stránky', 'Pages'), icon: ic, label: T(cs, en), run: page('#/' + v) })),
+    ...NOTIFY_TABS.map(([v, cs, en]) => ({ group: T('Stránky', 'Pages'), icon: 'bell', label: `${T('Oznámení', 'Notifications')} › ${T(cs, en)}`, run: page('#/notify/' + v) })),
+    ...[['next', 'Další položka', 'Next item', showNow({ action: 'next' })], ['restart', 'Restart přehrávače', 'Restart player', ACT.restartPlayer], ['bell', 'Poslat testovací oznámení', 'Send a test notification', ACT.ntfTest],
+      ['widget', 'Stálé widgety', 'Permanent widgets', async () => { S.layout = (await api('/api/player/settings')).layout || {}; ACT.zones(); }], ['shield', 'Účet a zabezpečení', 'Account and security', ACT.account],
+      ['moon', 'Světlý / tmavý vzhled', 'Light / dark look', () => $('#themeBtn').click()], ['help', 'Nápověda', 'Help', ACT.help]].map(([ic, cs, en, run]) => ({ group: T('Akce', 'Actions'), icon: ic, label: T(cs, en), run })),
+  ];
+}
+ACT.palette = async () => {
+  closeMenus();
+  if (!S.options.length) await loadPlayer().catch(() => {});
+  let box = $('#palette');
+  if (!box) { box = document.createElement('div'); box.id = 'palette'; box.className = 'palette'; document.body.append(box); box.onmousedown = e => { if (e.target === box) box.hidden = true; }; }
+  const all = paletteItems();
+  let list = [], at = 0;
+  box.innerHTML = `<div class="palette-box" role="dialog" aria-label="${T('Hledat', 'Search')}"><label class="palette-search">${icon('search')}<input placeholder="${T('Co ukázat nebo otevřít?', 'What to show or open?')}" autocomplete="off" spellcheck="false"><kbd>esc</kbd></label><div class="palette-list"></div></div>`;
+  const q = $('input', box), out = $('.palette-list', box);
+  const mark = i => { at = (i + list.length) % (list.length || 1); $$('.pi', out).forEach((x, n) => { x.classList.toggle('active', n === at); if (n === at) x.scrollIntoView({ block: 'nearest' }); }); };
+  const draw = () => {
+    const words = norm(q.value).split(/\s+/).filter(Boolean), seen = {};
+    list = all.filter(x => words.every(w => norm(x.label).includes(w)) && (seen[x.group] = (seen[x.group] || 0) + 1) <= (words.length ? 12 : 6));
+    out.innerHTML = list.map((x, i) => `${i && list[i - 1].group === x.group ? '' : `<h3>${x.group}</h3>`}<button type="button" class="pi" data-i="${i}">${icon(x.icon)}<span>${esc(x.label)}</span></button>`).join('') || `<div class="palette-empty">${T('Nic takového tu není.', 'Nothing like that here.')}</div>`;
+    mark(0);
+  };
+  const run = i => { box.hidden = true; if (list[i]) Promise.resolve(list[i].run()).catch(fail); };
+  out.onmousemove = e => { const b = e.target.closest('.pi'); if (b && Number(b.dataset.i) !== at) mark(Number(b.dataset.i)); };
+  out.onclick = e => { const b = e.target.closest('.pi'); if (b) run(Number(b.dataset.i)); };
+  q.oninput = draw;
+  q.onkeydown = e => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); mark(at + (e.key === 'ArrowDown' ? 1 : -1)); }
+    else if (e.key === 'Enter') { e.preventDefault(); run(at); } else if (e.key === 'Escape') { e.preventDefault(); box.hidden = true; }
+  };
+  box.hidden = false;
+  draw();
+  q.focus();
+};
+document.addEventListener('keydown', e => {
+  if ($('#app').hidden || dlg().open) return;
+  const typing = e.target.closest && e.target.closest('input, textarea, select, [contenteditable]');
+  if (((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') || (e.key === '/' && !typing)) { e.preventDefault(); const p = $('#palette'); if (p && !p.hidden) p.hidden = true; else ACT.palette(); }
+});
 
 (async function boot() {
   applyTheme();

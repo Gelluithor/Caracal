@@ -115,8 +115,8 @@ def alsa_candidates():
   out+=[x for x in names if x.startswith('hdmi:')]+[x for x in names if x.startswith(('plughw:','sysdefault:'))]
  except Exception:pass
  return list(dict.fromkeys(out))
-def aplay(path,device):
- r=subprocess.run(['aplay','-q']+(['-D',device] if device else [])+[str(path)],env=ENV,capture_output=True,text=True,timeout=15)
+def aplay(path,device,timeout=15):
+ r=subprocess.run(['aplay','-q']+(['-D',device] if device else [])+[str(path)],env=ENV,capture_output=True,text=True,timeout=timeout)
  if r.returncode:print(f"notification sound: aplay {'-D '+device if device else '(default device)'} failed: {(r.stderr or '').strip()[:300]}",flush=True)
  return r.returncode==0
 def custom_sound_file(level,key,volume):
@@ -159,32 +159,65 @@ def custom_sound_file(level,key,volume):
  except Exception as error:
   print('notification sound: uploaded sound not usable, playing the default chime:',error,flush=True)
   return None
-def play_sound(level,volume,device,custom=None):
+def play_file(path,device,timeout=15):
+ # through the configured ALSA device, or the first one that works
+ global sound_device_found
+ if os.name=='nt':
+  import winsound;winsound.PlaySound(str(path),winsound.SND_FILENAME);return
+ if shutil.which('aplay'):
+  if device:
+   aplay(path,device,timeout);return
+  if sound_device_found is not None and aplay(path,sound_device_found,timeout):return
+  for candidate in alsa_candidates():
+   if candidate!=sound_device_found and aplay(path,candidate,timeout):
+    if candidate:print('notification sound: playing through',candidate,'(set it in the notification settings to skip the search)',flush=True)
+    sound_device_found=candidate;return
+  print('notification sound: no ALSA output worked; check that /dev/snd is available (aplay -l) and the TV is not muted',flush=True)
+  return
+ for player in (['paplay'],['pw-play']):
+  if shutil.which(player[0]):
+   r=subprocess.run(player+[str(path)],env=ENV,capture_output=True,text=True,timeout=timeout)
+   if r.returncode:print('notification sound:',player[0],'failed:',(r.stderr or '').strip()[:300],flush=True)
+   return
+ print('notification sound: no aplay, paplay or pw-play found',flush=True)
+def speech_file(notification_id,volume):
+ # the notification read aloud: the app makes a WAV, here it gets the volume and the format every HDMI output takes
+ # (stereo 48 kHz, like the chimes)
+ with local_get(f'{CARACAL_BASE}/api/notify/speech/{notification_id}/overlay',75) as response:raw=response.read(20*1024**2)
+ import io
+ with wave.open(io.BytesIO(raw)) as w:rate,channels,width=w.getframerate(),w.getnchannels(),w.getsampwidth();frames=w.readframes(w.getnframes())
+ if width!=2:raise ValueError('unexpected sample format')
+ samples=array.array('h',frames)
+ if sys.byteorder=='big':samples.byteswap()
+ mono=samples[::channels];n=len(mono)
+ if not n:raise ValueError('empty speech')
+ peak=max(1,max(mono),-min(mono));gain=.9*(volume/100)**2*32767/peak;total=int(n*48000/rate);out=array.array('h',bytes(total*4))
+ for i in range(total):
+  x=i*rate/48000;a=int(x);b=mono[a+1] if a+1<n else mono[a];v=int((mono[a]+(b-mono[a])*(x-a))*gain)
+  out[2*i]=out[2*i+1]=max(-32768,min(32767,v))
+ if sys.byteorder=='big':out.byteswap()
+ SOUND_DIR.mkdir(parents=True,exist_ok=True);path=SOUND_DIR/'speech.wav';tmp=path.with_suffix('.tmp')
+ with wave.open(str(tmp),'wb') as f:f.setnchannels(2);f.setsampwidth(2);f.setframerate(48000);f.writeframes(out.tobytes())
+ tmp.replace(path);return path,total/48000
+sound_lock=threading.Lock()   # one after another: the sentence of the previous notification is not cut
+def play_sound(level,volume,device,custom=None,chime=True,speak=None):
+ # the chime of the level and then, when it should be read aloud, the notification itself (speak = its id)
  def run():
-  global sound_device_found
   try:
    volume_pct=max(0,min(100,int(volume)))
-   print('notification sound:',level,f'{volume_pct} %',device or 'automatic output','uploaded sound' if custom else 'chime',flush=True)
+   print('notification sound:',level,f'{volume_pct} %',device or 'automatic output',('uploaded sound' if custom else 'chime') if chime else '','speech' if speak else '',flush=True)
    if volume_pct==0:return
-   path=(custom_sound_file(level,custom,volume_pct) if custom else None) or sound_file(level,volume_pct)
-   if os.name=='nt':
-    import winsound;winsound.PlaySound(str(path),winsound.SND_FILENAME);return
-   if shutil.which('aplay'):
-    if device:
-     aplay(path,device);return
-    if sound_device_found is not None and aplay(path,sound_device_found):return
-    for candidate in alsa_candidates():
-     if candidate!=sound_device_found and aplay(path,candidate):
-      if candidate:print('notification sound: playing through',candidate,'(set it in the notification settings to skip the search)',flush=True)
-      sound_device_found=candidate;return
-    print('notification sound: no ALSA output worked; check that /dev/snd is available (aplay -l) and the TV is not muted',flush=True)
-    return
-   for player in (['paplay'],['pw-play']):
-    if shutil.which(player[0]):
-     r=subprocess.run(player+[str(path)],env=ENV,capture_output=True,text=True,timeout=15)
-     if r.returncode:print('notification sound:',player[0],'failed:',(r.stderr or '').strip()[:300],flush=True)
-     return
-   print('notification sound: no aplay, paplay or pw-play found',flush=True)
+   ready={}
+   def prepare():
+    try:ready['speech']=speech_file(speak,volume_pct)
+    except Exception as error:print('notification speech:',error,flush=True)
+   voice=threading.Thread(target=prepare,daemon=True) if speak else None
+   with sound_lock:
+    if voice:voice.start()   # made while the chime plays
+    if chime:play_file((custom_sound_file(level,custom,volume_pct) if custom else None) or sound_file(level,volume_pct),device)
+    if voice:
+     voice.join(80)
+     if ready.get('speech'):play_file(ready['speech'][0],device,ready['speech'][1]+15)
   except Exception as error:print('notification sound error',error,flush=True)
  threading.Thread(target=run,daemon=True).start()
 
@@ -410,7 +443,7 @@ def notify_tick(now,bar_height):
    toast_build(cur,data);toast.update_idletasks();toast_place(data.get('position') or 'top-right',0,bar_height);toast.deiconify()
   toast_shown=want;toast_phase='in';toast_phase_start=now
   # only for a notification that has just appeared, not when the overlay restarts in the middle of one
-  if cur.get('sound') and remaining>=float(cur.get('duration') or 0)-3:play_sound(cur.get('level') or 'info',data.get('volume',70),data.get('sound_device') or '',(data.get('sounds') or {}).get(cur.get('level') or 'info'))
+  if (cur.get('sound') or cur.get('speak')) and remaining>=float(cur.get('duration') or 0)-3:play_sound(cur.get('level') or 'info',data.get('volume',70),data.get('sound_device') or '',(data.get('sounds') or {}).get(cur.get('level') or 'info'),bool(cur.get('sound')),cur.get('id') if cur.get('speak') else None)
  elif cur and toast_shown==want and toast_content!=content_key(cur,data):
   # the sender updated it (same key) or the queue length changed; the picture look keeps the screen it read
   if toast_mode=='img':

@@ -111,6 +111,15 @@ chime, warning two beeps, critical urgent beeping). In **Notifications → Setti
 A single notification can override the setting with `"sound": true` or `"sound": false` (header `X-Sound: yes/no`);
 `"sound": true` always plays; volume 0 mutes the screen completely. The chime plays when the notification appears, not again when the overlay restarts.
 
+**Read aloud:** *Read aloud* in the same settings chooses which levels the device reads after the chime (title, then the
+text; addresses, emoji and long ids are left out), the language and the voice. The basic voice (eSpeak NG) works at once;
+the natural one (Piper) is downloaded once per language, about 60 MB, with the button that appears. A notification
+can override the setting with `"speak": true` or `"speak": false` (header `X-Speak: yes/no`). The voice is made on the
+device, so the text is not sent anywhere.
+
+**Quiet hours:** during the chosen time only critical notifications make a sound or are read; the others are shown silently,
+also those sent with `"sound": true`. The time is that of the computer where it was set.
+
 **Custom sounds:** under *Notifications → Custom sounds* (or from CARACAL Fleet) each level can get its own MP3
 instead of the generated chime, at most 5 MB. The overlay downloads it from the app once, converts it with `mpg123`
 to stereo 48 kHz WAV and plays at most 15 s with the volume of the settings. If the file cannot be converted, the
@@ -238,6 +247,7 @@ API (administrator session): `GET/POST /api/notify/watchers`, `PUT/DELETE /api/n
 | `key` | deduplication key, e.g. `backup-db01` |
 | `source` | name shown on the notification (default: the token's app name) |
 | `sound` | `true` / `false`: play or do not play a sound regardless of the level (default: by the sound setting) |
+| `speak` | `true` / `false`: read or do not read it aloud regardless of the level (default: by the setting) |
 
 At least `title` or `message` is required. Up to 5 notifications can be sent at once as a JSON array or as
 `{"notifications": [...]}`.
@@ -251,7 +261,7 @@ Accepted bodies:
 - **Grafana alerting / Prometheus Alertmanager** webhooks (`alerts` array): one notification per alert, `severity`
   label sets the level, resolved alerts are `success`,
 - **Uptime Kuma** webhooks (`heartbeat` + `monitor`): DOWN is `critical`, UP is `success`,
-- **plain text** (the body is the message; `Title`, `X-Level` or `Priority`, `X-Duration`, `X-Key`, `X-Sound` headers),
+- **plain text** (the body is the message; `Title`, `X-Level` or `Priority`, `X-Duration`, `X-Key`, `X-Sound`, `X-Speak` headers),
 - **form data** (`application/x-www-form-urlencoded`) with the fields above.
 
 CARACAL Fleet can send the same bodies to `POST /api/fleet/v1/notify` with its `X-Fleet-Key`.
