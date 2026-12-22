@@ -178,6 +178,62 @@ def test_speech(app, tmp_path, monkeypatch):
         assert r.status_code == 200 and r.content[:4] == b'RIFF' and len(r.content) > 5000
 
 
+def test_speech_language(app):
+    s = app.speech
+    for text, want in (('Výpadek kamery. Kamera u vchodu neodpovídá.', 'cs'), ('Server je dole', 'cs'), ('Kúrenie sa pokazilo, prosím volajte údržbu', 'sk'),
+                       ('The camera at the entrance is down', 'en'), ('Die Tür ist offen', 'de'), ('Kamera nie działa, proszę sprawdzić', 'pl'),
+                       ('Příliš žluťoučký kůň', 'cs'), ('Vytápění', 'cs')):
+        assert s.language(text, 'en') == want, text
+    assert s.language('DB01', 'pl') == 'pl' and s.language('', 'cs') == 'cs' and s.language('Test', 'en') == 'en'
+    assert s.spoken('Konec v 14:35, začátek v 8:00, 41 °C', 'cs') == 'Konec v 14 35, začátek v 8 hodin, 41 stupňů'
+    assert s.spoken('v 8:00 hodin', 'cs') == 'v 8 hodin' and s.spoken('10:20:30:40', 'en').count(':') <= 2
+    assert s.sentences('Pozor. Zavřete dveře. Děkujeme') == ['Pozor. Zavřete dveře.', 'Děkujeme.']
+    long = s.sentences('slovo ' * 60)
+    assert all(len(x) <= 161 for x in long) and ' '.join(long).count('slovo') == 60
+    assert s.sentences('x' * 400) and s.sentences('') == []
+
+
+def test_speech_parts(app, tmp_path, monkeypatch):
+    """The better voice reads by sentences; what it does not manage the others read; a slow device never uses it."""
+    import json
+    s = app.speech
+    runs, broken = [], set()
+
+    def run(command, stdin):
+        runs.append('hd' if 'hd' in command else 'piper' if 'piper' in command else 'basic')
+        if runs[-1] in broken:
+            return False
+        targets = [t for _, t in json.loads(stdin)] if runs[-1] != 'basic' else [command[command.index('-w') + 1]]
+        for t in targets:
+            open(t, 'wb').write(b'RIFF' + bytes(100))
+        return True
+    monkeypatch.setattr(s, '_run', run)
+    monkeypatch.setattr(s, '_piper', lambda: True)
+    monkeypatch.setattr(s, '_memory', lambda: 4000)
+    asked = []
+    monkeypatch.setattr(s, 'download', lambda data, what, again=True: asked.append(what))
+    text = 'Výpadek kamery. Zkontrolujte prosím napájení.'
+    assert s.wav(tmp_path, text, 'en', 'natural') and runs == ['basic'] and asked == ['hd']      # nothing downloaded yet
+    hd = tmp_path / 'voices' / 'supertonic-3'
+    hd.mkdir(parents=True)
+    for f in s.HD_FILES:
+        (hd / f).write_bytes(b'x')
+    (hd / 'speed.json').write_text('{"speed": 0.4}')
+    runs.clear()
+    a, b = (s.wav(tmp_path, text, 'en', 'natural', i) for i in (0, 1))
+    assert a and b and a != b and runs == ['hd'] and s.wav(tmp_path, text, 'en', 'natural', 2) is None
+    broken.add('hd')
+    assert s.wav(tmp_path, 'Nová zpráva je tady.', 'en', 'natural') and runs == ['hd', 'hd', 'basic']
+    (hd / 'speed.json').write_text('{"speed": 2.5}')
+    asked.clear()
+    assert s.wav(tmp_path, text, 'en', 'natural') and s.wav(tmp_path, text, 'en', 'natural', 1) is None and asked[0] == 'cs'
+    monkeypatch.setattr(s, '_memory', lambda: 500)
+    (hd / 'speed.json').unlink()
+    asked.clear()
+    s.prepare(tmp_path, 'de')
+    assert asked == ['de']
+
+
 def test_quiet_hours(app):
     from datetime import datetime, timezone
     at = lambda h, m=0: datetime(2026, 1, 10, h, m, tzinfo=timezone.utc)

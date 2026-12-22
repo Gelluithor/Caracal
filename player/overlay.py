@@ -1,4 +1,4 @@
-import base64,json,time,tkinter as tk,subprocess,os,sys,threading,urllib.request
+import base64,json,time,queue,tkinter as tk,subprocess,os,sys,threading,urllib.request
 from pathlib import Path
 STATE=Path('/var/lib/caracal/player-control-v2.json')
 ENV=dict(os.environ,DISPLAY=':0',XAUTHORITY='/home/caracal/.Xauthority')
@@ -180,10 +180,14 @@ def play_file(path,device,timeout=15):
    if r.returncode:print('notification sound:',player[0],'failed:',(r.stderr or '').strip()[:300],flush=True)
    return
  print('notification sound: no aplay, paplay or pw-play found',flush=True)
-def speech_file(notification_id,volume):
- # the notification read aloud: the app makes a WAV, here it gets the volume and the format every HDMI output takes
- # (stereo 48 kHz, like the chimes)
- with local_get(f'{CARACAL_BASE}/api/notify/speech/{notification_id}/overlay',75) as response:raw=response.read(20*1024**2)
+def speech_file(notification_id,volume,part=0):
+ # a part of the notification read aloud: the app makes a WAV, here it gets the volume and the format every HDMI output
+ # takes (stereo 48 kHz, like the chimes); None = there are no more parts
+ try:
+  with local_get(f'{CARACAL_BASE}/api/notify/speech/{notification_id}/overlay?part={part}',75) as response:raw=response.read(20*1024**2)
+ except urllib.error.HTTPError as error:
+  if part and error.code==404:return None
+  raise
  import io
  with wave.open(io.BytesIO(raw)) as w:rate,channels,width=w.getframerate(),w.getnchannels(),w.getsampwidth();frames=w.readframes(w.getnframes())
  if width!=2:raise ValueError('unexpected sample format')
@@ -196,7 +200,7 @@ def speech_file(notification_id,volume):
   x=i*rate/48000;a=int(x);b=mono[a+1] if a+1<n else mono[a];v=int((mono[a]+(b-mono[a])*(x-a))*gain)
   out[2*i]=out[2*i+1]=max(-32768,min(32767,v))
  if sys.byteorder=='big':out.byteswap()
- SOUND_DIR.mkdir(parents=True,exist_ok=True);path=SOUND_DIR/'speech.wav';tmp=path.with_suffix('.tmp')
+ SOUND_DIR.mkdir(parents=True,exist_ok=True);path=SOUND_DIR/f'speech-{part%2}.wav';tmp=path.with_suffix('.tmp')
  with wave.open(str(tmp),'wb') as f:f.setnchannels(2);f.setsampwidth(2);f.setframerate(48000);f.writeframes(out.tobytes())
  tmp.replace(path);return path,total/48000
 sound_lock=threading.Lock()   # one after another: the sentence of the previous notification is not cut
@@ -207,17 +211,24 @@ def play_sound(level,volume,device,custom=None,chime=True,speak=None):
    volume_pct=max(0,min(100,int(volume)))
    print('notification sound:',level,f'{volume_pct} %',device or 'automatic output',('uploaded sound' if custom else 'chime') if chime else '','speech' if speak else '',flush=True)
    if volume_pct==0:return
-   ready={}
+   parts=queue.Queue(1)   # the next part is made while one plays; two files take turns
+   played=threading.Semaphore(1)
    def prepare():
-    try:ready['speech']=speech_file(speak,volume_pct)
+    try:
+     for part in range(100):
+      played.acquire();ready=speech_file(speak,volume_pct,part)
+      if not ready:break
+      parts.put(ready)
     except Exception as error:print('notification speech:',error,flush=True)
+    parts.put(None)
    voice=threading.Thread(target=prepare,daemon=True) if speak else None
    with sound_lock:
     if voice:voice.start()   # made while the chime plays
     if chime:play_file((custom_sound_file(level,custom,volume_pct) if custom else None) or sound_file(level,volume_pct),device)
-    if voice:
-     voice.join(80)
-     if ready.get('speech'):play_file(ready['speech'][0],device,ready['speech'][1]+15)
+    while voice:
+     ready=parts.get(timeout=160)
+     if not ready:break
+     played.release();play_file(ready[0],device,ready[1]+15)
   except Exception as error:print('notification sound error',error,flush=True)
  threading.Thread(target=run,daemon=True).start()
 

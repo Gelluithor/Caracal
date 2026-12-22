@@ -112,9 +112,12 @@ A single notification can override the setting with `"sound": true` or `"sound":
 `"sound": true` always plays; volume 0 mutes the screen completely. The chime plays when the notification appears, not again when the overlay restarts.
 
 **Read aloud:** *Read aloud* in the same settings chooses which levels the device reads after the chime (title, then the
-text; addresses, emoji and long ids are left out), the language and the voice. The basic voice (eSpeak NG) works at once;
-the natural one (Piper) is downloaded once per language, about 60 MB, with the button that appears. A notification
-can override the setting with `"speak": true` or `"speak": false` (header `X-Speak: yes/no`). The voice is made on the
+text; addresses, emoji and long ids are left out) and the voice. The device recognizes English, Czech, Slovak, German and
+Polish from the text; the language in the settings is used when the text does not tell. The **natural** voice downloads by
+itself after saving: [Supertonic 3](https://huggingface.co/Supertone/supertonic-3) (145 MB, one model for all languages,
+license [OpenRAIL-M](https://huggingface.co/Supertone/supertonic-3/blob/main/LICENSE)), or, when the device would make the
+speech slower than it is spoken or has less than 900 MB of free memory, [Piper](https://github.com/OHF-Voice/piper1-gpl)
+(about 60 MB per language). Until then the **basic** one (eSpeak NG, sounds like a robot) reads. A notification can override the setting with `"speak": true` or `"speak": false` (header `X-Speak: yes/no`). The voice is made on the
 device, so the text is not sent anywhere.
 
 **Quiet hours:** during the chosen time only critical notifications make a sound or are read; the others are shown silently,
