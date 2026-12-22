@@ -115,10 +115,23 @@ def alsa_candidates():
   out+=[x for x in names if x.startswith('hdmi:')]+[x for x in names if x.startswith(('plughw:','sysdefault:'))]
  except Exception:pass
  return list(dict.fromkeys(out))
-def aplay(path,device,timeout=15):
- r=subprocess.run(['aplay','-q']+(['-D',device] if device else [])+[str(path)],env=ENV,capture_output=True,text=True,timeout=timeout)
- if r.returncode:print(f"notification sound: aplay {'-D '+device if device else '(default device)'} failed: {(r.stderr or '').strip()[:300]}",flush=True)
- return r.returncode==0
+def play_limit(path):
+ # how long a player may run: the length of the file and a few seconds to open and close the output
+ try:
+  with wave.open(str(path)) as w:return w.getnframes()/w.getframerate()+4
+ except Exception:return 20
+def aplay(path,device,tries=1):
+ # True = played; tries: an output that is still busy (with the sound before) gets another chance after a moment
+ name='-D '+device if device else '(default device)'
+ for left in range(tries-1,-1,-1):
+  try:r=subprocess.run(['aplay','-q']+(['-D',device] if device else [])+[str(path)],env=ENV,capture_output=True,text=True,timeout=play_limit(path))
+  except subprocess.TimeoutExpired:
+   # it had time for the whole file and only did not end: heard, so not again on another output
+   print('notification sound: aplay',name,'did not end, stopped',flush=True);return True
+  if not r.returncode:return True
+  print(f"notification sound: aplay {name} failed: {(r.stderr or '').strip()[:300]}",flush=True)
+  if not left or 'busy' not in (r.stderr or '').lower():return False
+  time.sleep(.5)
 def custom_sound_file(level,key,volume):
  # an uploaded MP3: downloaded once, converted to stereo 48 kHz WAV (at most 15 s) and scaled to the volume;
  # None when it cannot be converted, then the generated chime plays instead
@@ -159,24 +172,24 @@ def custom_sound_file(level,key,volume):
  except Exception as error:
   print('notification sound: uploaded sound not usable, playing the default chime:',error,flush=True)
   return None
-def play_file(path,device,timeout=15):
+def play_file(path,device):
  # through the configured ALSA device, or the first one that works
  global sound_device_found
  if os.name=='nt':
   import winsound;winsound.PlaySound(str(path),winsound.SND_FILENAME);return
  if shutil.which('aplay'):
   if device:
-   aplay(path,device,timeout);return
-  if sound_device_found is not None and aplay(path,sound_device_found,timeout):return
+   aplay(path,device,5);return
+  if sound_device_found is not None and aplay(path,sound_device_found,5):return
   for candidate in alsa_candidates():
-   if candidate!=sound_device_found and aplay(path,candidate,timeout):
+   if candidate!=sound_device_found and aplay(path,candidate):
     if candidate:print('notification sound: playing through',candidate,'(set it in the notification settings to skip the search)',flush=True)
     sound_device_found=candidate;return
   print('notification sound: no ALSA output worked; check that /dev/snd is available (aplay -l) and the TV is not muted',flush=True)
   return
  for player in (['paplay'],['pw-play']):
   if shutil.which(player[0]):
-   r=subprocess.run(player+[str(path)],env=ENV,capture_output=True,text=True,timeout=timeout)
+   r=subprocess.run(player+[str(path)],env=ENV,capture_output=True,text=True,timeout=play_limit(path))
    if r.returncode:print('notification sound:',player[0],'failed:',(r.stderr or '').strip()[:300],flush=True)
    return
  print('notification sound: no aplay, paplay or pw-play found',flush=True)
@@ -202,7 +215,7 @@ def speech_file(notification_id,volume,part=0):
  if sys.byteorder=='big':out.byteswap()
  SOUND_DIR.mkdir(parents=True,exist_ok=True);path=SOUND_DIR/f'speech-{part%2}.wav';tmp=path.with_suffix('.tmp')
  with wave.open(str(tmp),'wb') as f:f.setnchannels(2);f.setsampwidth(2);f.setframerate(48000);f.writeframes(out.tobytes())
- tmp.replace(path);return path,total/48000
+ tmp.replace(path);return path
 sound_lock=threading.Lock()   # one after another: the sentence of the previous notification is not cut
 def play_sound(level,volume,device,custom=None,chime=True,speak=None):
  # the chime of the level and then, when it should be read aloud, the notification itself (speak = its id)
@@ -224,11 +237,14 @@ def play_sound(level,volume,device,custom=None,chime=True,speak=None):
    voice=threading.Thread(target=prepare,daemon=True) if speak else None
    with sound_lock:
     if voice:voice.start()   # made while the chime plays
-    if chime:play_file((custom_sound_file(level,custom,volume_pct) if custom else None) or sound_file(level,volume_pct),device)
+    if chime:
+     # whatever happens to the sound, the notification is still read
+     try:play_file((custom_sound_file(level,custom,volume_pct) if custom else None) or sound_file(level,volume_pct),device)
+     except Exception as error:print('notification sound error',error,flush=True)
     while voice:
      ready=parts.get(timeout=160)
      if not ready:break
-     played.release();play_file(ready[0],device,ready[1]+15)
+     played.release();play_file(ready,device)
   except Exception as error:print('notification sound error',error,flush=True)
  threading.Thread(target=run,daemon=True).start()
 
