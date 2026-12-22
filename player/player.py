@@ -101,11 +101,22 @@ def layout_rects(lay,w,h):
  if side:out.append(('side',(0 if left else w-sw,0,sw,h-th),side['widget']))
  if tick:out.append(('ticker',(0,h-th,w,th),tick['widget']))
  return (sw if left else 0,0,w-sw,h-th),out
+# a window that closes in the middle of a request must not end the player, which is what Xlib does by default
+_x_errors=ctypes.CFUNCTYPE(ctypes.c_int,ctypes.c_void_p,ctypes.c_void_p)(lambda d,e:0)
+def no_frame(wid):
+ # Motif hints without decorations. Written through Xlib: Openbox reads only a property of the type _MOTIF_WM_HINTS,
+ # which xprop cannot set
+ x=ctypes.CDLL('libX11.so.6');x.XSetErrorHandler(_x_errors);x.XOpenDisplay.restype=ctypes.c_void_p;x.XInternAtom.restype=ctypes.c_ulong
+ d=ctypes.c_void_p(x.XOpenDisplay(XENV()['DISPLAY'].encode()))
+ if not d:return
+ atom=ctypes.c_ulong(x.XInternAtom(d,b'_MOTIF_WM_HINTS',0))
+ x.XChangeProperty(d,ctypes.c_ulong(int(wid)),atom,atom,32,0,(ctypes.c_ulong*5)(2,0,0,0,0),5);x.XCloseDisplay(d)
 def undecorate(wid,rect):
- # no frame (Motif hints, honoured by Openbox), at its place and above the player
+ # no frame, at its place and above the player
  env=XENV()
- for cmd in (['xprop','-id',wid,'-f','_MOTIF_WM_HINTS','32c','-set','_MOTIF_WM_HINTS','2, 0, 0, 0, 0'],
-             ['wmctrl','-i','-r',wid,'-b','remove,fullscreen,maximized_vert,maximized_horz'],
+ try:no_frame(wid)
+ except Exception as e:print('frame',e,flush=True)
+ for cmd in (['wmctrl','-i','-r',wid,'-b','remove,fullscreen,maximized_vert,maximized_horz'],
              ['wmctrl','-i','-r',wid,'-e','0,%d,%d,%d,%d'%rect]):
   subprocess.run(cmd,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
 def windows(cls):
@@ -416,16 +427,16 @@ def apply_scroll(page,a):
 # Cameras: the streams of a camera item play in mpv windows over the browser, as a grid (Chromium cannot play RTSP).
 # They stay for the item's display time; a stream that drops is started again.
 CAMERA_TAG='caracal-camera'
-cameras={'procs':[],'item':None,'specs':[]}
+cameras={'procs':[],'item':None,'specs':[],'rects':[],'placed':set()}
 def camera_grid(n,w,h,layout='auto'):
  cols={'1':1,'2':2,'2x2':2,'3x3':3}.get(layout) or (1 if n<=1 else 2 if n<=4 else 3)
  rows=max(1,-(-n//cols)) if layout!='2' else 1
  cols=max(cols,-(-n//rows)) if layout=='2' else cols
  cw,ch=w//cols,h//rows
  return [(cw,ch,(i%cols)*cw,(i//cols)*ch) for i in range(n)]
-def camera_args(url,cell,audio=False):
+def camera_args(url,cell,audio=False,index=0):
  cw,ch,x,y=cell
- return ['mpv','--no-config','--really-quiet','--title='+CAMERA_TAG,'--no-border','--ontop','--no-osc','--no-input-default-bindings',
+ return ['mpv','--no-config','--really-quiet','--title=%s-%d'%(CAMERA_TAG,index),'--no-border','--ontop','--no-osc','--no-input-default-bindings',
   '--input-vo-keyboard=no','--cursor-autohide=always','--stop-screensaver=no','--keepaspect=yes','--profile=low-latency','--untimed','--cache=no',
   '--rtsp-transport=tcp','--hwdec=auto-safe','--network-timeout=10',f'--geometry={cw}x{ch}+{x}+{y}']+([] if audio else ['--no-audio'])+[url]
 def stop_cameras():
@@ -437,7 +448,7 @@ def stop_cameras():
   except Exception:
    try:p.kill()
    except Exception:pass
- cameras.update(procs=[],item=None,specs=[])
+ cameras.update(procs=[],item=None,specs=[],rects=[],placed=set())
 def start_cameras(a):
  import shutil
  cam=get('/api/player/camera/'+str(a['id']))
@@ -445,24 +456,32 @@ def start_cameras(a):
  if not shutil.which('mpv'):return text('no_mpv')
  ox,oy,w,h=MAIN or (0,0)+display_size();env=dict(os.environ,DISPLAY=os.getenv('DISPLAY',':0'))
  cells=[(cw,ch,x+ox,y+oy) for cw,ch,x,y in camera_grid(len(cam['streams']),w,h,cam.get('layout','auto'))]
- specs=[camera_args(s['url'],cells[i],cam.get('audio') and i==0) for i,s in enumerate(cam['streams'])]
- cameras.update(item=a['id'],specs=specs,procs=[subprocess.Popen(x,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL) for x in specs])
+ specs=[camera_args(s['url'],cells[i],cam.get('audio') and i==0,i) for i,s in enumerate(cam['streams'])]
+ cameras.update(item=a['id'],specs=specs,rects=[(x,y,cw,ch) for cw,ch,x,y in cells],placed=set(),procs=[subprocess.Popen(x,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL) for x in specs])
  return ''
+def place_cameras():
+ # Openbox reads the 'no border' of mpv as a frame with everything, so a new camera window has its frame taken off here
+ for i,rect in enumerate(cameras['rects']):
+  if i in cameras['placed']:continue
+  try:ids=subprocess.check_output(['xdotool','search','--onlyvisible','--name','^%s-%d$'%(CAMERA_TAG,i)],text=True,env=XENV(),stderr=subprocess.DEVNULL).split()
+  except Exception:ids=[]
+  for wid in ids:undecorate(wid,rect)
+  if ids:cameras['placed'].add(i)
+ return len(cameras['placed'])
 def wait_cameras(wait=4.0):
  # until the streams have their windows (mpv opens one with the first picture)
  end=time.time()+wait
  while time.time()<end and cameras['procs']:
-  try:n=len(subprocess.check_output(['xdotool','search','--onlyvisible','--name','^'+CAMERA_TAG+'$'],text=True,env=XENV(),stderr=subprocess.DEVNULL).split())
-  except Exception:n=0
-  if n>=len(cameras['procs']):break
+  if place_cameras()>=len(cameras['procs']):break
   time.sleep(.2)
 def watch_cameras():
  # a camera that dropped (network, reboot of the camera) is started again
  env=dict(os.environ,DISPLAY=os.getenv('DISPLAY',':0'))
  for i,p in enumerate(cameras['procs']):
   if p.poll() is not None:
-   print('camera stream ended, starting it again',flush=True)
+   print('camera stream ended, starting it again',flush=True);cameras['placed'].discard(i)
    cameras['procs'][i]=subprocess.Popen(cameras['specs'][i],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+ if len(cameras['placed'])<len(cameras['rects']):place_cameras()
 # Several things on one screen: every cell is an app window of the same browser (a second Chromium started with the
 # same profile only asks the running one to open it), so the cells share its logins. The windows only ever change
 # their stacking: hidden cells wait below the main window (on a blank page), a multi view loads its pages into them
@@ -731,7 +750,7 @@ def run():
  global CDP,LANG,resume_index
  LANG=(get('/api/player/lang') or {}).get('lang','en')
  CDP=None;dark_applied.clear();cells.update(pages=[],cdps=[],rects=[],item=None,shown=False);w,h=display_size();os.makedirs(PROFILE,exist_ok=True)
- stop_cameras();subprocess.run(['pkill','-f','--title='+CAMERA_TAG],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)   # left over by a restart
+ stop_cameras();subprocess.run(['pkill','-f','--','--title='+CAMERA_TAG],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)   # left over by a restart
  curtain.lift()
  with sync_playwright() as pw:
   layout=get('/api/player/layout',{}) or {}

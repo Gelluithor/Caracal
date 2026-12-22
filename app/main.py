@@ -34,7 +34,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from passlib.context import CryptContext
 
-from app import passkeys, speech, twofactor
+from app import elenvar, passkeys, speech, twofactor
 from app.messages import tr
 
 # ------------------------------------------------------------------ storage and security
@@ -2697,6 +2697,94 @@ def _camera_secrets(row):
         return []
 
 
+# ---- Elenvar: the cameras of its recorders, picked from a list (app/elenvar.py)
+
+def _elenvar():
+    """The saved connection {'url', 'token', 'verify', 'display'}, or None."""
+    r = rows("SELECT value FROM player_settings WHERE key='elenvar'")
+    try:
+        return json.loads(vault.decrypt(r[0]['value'].encode()).decode()) if r and r[0]['value'] else None
+    except Exception:
+        return None
+
+
+def _elenvar_required():
+    conn = _elenvar()
+    if not conn:
+        raise HTTPException(409, 'Elenvar není připojený')
+    return conn
+
+
+def _elenvar_error(e):
+    return HTTPException(400, {'elenvar_code': 'Tohle není připojovací kód z Elenvaru', 'elenvar_certificate': 'elenvar_certificate',
+                               'elenvar_denied': 'Elenvar přístup odmítl, obrazovka byla nejspíš zrušena',
+                               'elenvar_old': 'Elenvar je starší než 1.4 a obrazovky ještě neumí'}.get(str(e), 'Elenvar na této adrese neodpovídá'))
+
+
+def _elenvar_streams(streams):
+    """Cameras picked from Elenvar ({'elenvar': id, 'quality', 'name'}) become its streams with the stored token."""
+    if not isinstance(streams, list) or not any(isinstance(s, dict) and s.get('elenvar') for s in streams):
+        return streams
+    conn = _elenvar_required()
+    try:
+        return [elenvar.stream(conn, s['elenvar'], s.get('quality'), s.get('name')) if isinstance(s, dict) and s.get('elenvar') else s for s in streams]
+    except (TypeError, ValueError):
+        raise HTTPException(400, 'Kamera nebyla nalezena')
+
+
+@app.get('/api/elenvar')
+def elenvar_state(u=Depends(auth)):
+    conn = _elenvar()
+    return {'connected': True, 'url': conn['url'], 'display': conn.get('display', ''), 'verify': conn.get('verify', True)} if conn else {'connected': False}
+
+
+@app.put('/api/elenvar')
+async def elenvar_connect(request: Request, u=Depends(auth)):
+    d = await request.json()
+    try:
+        conn = {**elenvar.decode(d.get('code')), 'verify': not d.get('insecure')}
+        conn['display'] = (await asyncio.to_thread(elenvar.cameras, conn))['display']
+    except elenvar.ElenvarError as e:
+        raise _elenvar_error(e)
+    c = con()
+    c.execute("INSERT OR REPLACE INTO player_settings(key,value) VALUES('elenvar',?)", (vault.encrypt(json.dumps(conn).encode()).decode(),))
+    # cameras already in the playlist get the token of the new code
+    for a in c.execute("SELECT * FROM assets WHERE kind='camera'").fetchall():
+        streams, secrets_ = json.loads(a['source'] or '{}').get('streams', []), _camera_secrets(dict(a))
+        if any(elenvar.ours(conn, s.get('url')) for s in streams):
+            secrets_ = [{'username': elenvar.USER, 'password': conn['token']} if elenvar.ours(conn, s.get('url')) else (secrets_[i] if i < len(secrets_) else {})
+                        for i, s in enumerate(streams)]
+            c.execute('UPDATE assets SET secret_enc=? WHERE id=?', (vault.encrypt(json.dumps(secrets_).encode()), a['id']))
+    c.commit()
+    c.close()
+    return elenvar_state(u)
+
+
+@app.delete('/api/elenvar')
+def elenvar_disconnect(u=Depends(auth)):
+    c = con()
+    c.execute("DELETE FROM player_settings WHERE key='elenvar'")
+    c.commit()
+    c.close()
+    return {'ok': True}
+
+
+@app.get('/api/elenvar/cameras')
+def elenvar_cameras(u=Depends(auth)):
+    try:
+        return elenvar.cameras(_elenvar_required())
+    except elenvar.ElenvarError as e:
+        raise _elenvar_error(e)
+
+
+@app.get('/api/elenvar/cameras/{camera_id}/snapshot')
+def elenvar_snapshot(camera_id: int, u=Depends(auth)):
+    try:
+        return Response(elenvar.snapshot(_elenvar_required(), camera_id), media_type='image/jpeg', headers={'Cache-Control': 'private, max-age=30'})
+    except elenvar.ElenvarError as e:
+        raise _elenvar_error(e)
+
+
 def _save_camera(data, asset_id=None):
     name = str(data.get('name', '')).strip()[:200]
     if not name:
@@ -2704,7 +2792,7 @@ def _save_camera(data, asset_id=None):
     old = rows('SELECT * FROM assets WHERE id=?', (asset_id,)) if asset_id else []
     if asset_id and (not old or old[0]['kind'] != 'camera'):
         raise HTTPException(404, 'Kamera nebyla nalezena')
-    public, secrets_ = _camera_streams(data.get('streams'), _camera_secrets(old[0]) if old else None)
+    public, secrets_ = _camera_streams(_elenvar_streams(data.get('streams')), _camera_secrets(old[0]) if old else None)
     source = json.dumps({'streams': public, 'layout': _camera_layout(data.get('layout')), 'audio': bool(data.get('audio'))}, ensure_ascii=False)
     duration = _duration(data.get('duration'), old[0]['duration'] if old else 30)
     enc = vault.encrypt(json.dumps(secrets_).encode())

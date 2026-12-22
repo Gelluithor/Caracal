@@ -57,6 +57,8 @@ on the system with the classic installation). Logins of websites are stored encr
 
 - **One playlist** of web pages, images, videos and IP cameras (RTSP, HTTP; ONVIF search, a grid of up to 9 streams
   played by mpv), in drag-and-drop order
+- **Cameras from [Elenvar](https://gelluithor.dev/elenvar/)** (Hikvision recorders): paste one code and pick the cameras
+  by their pictures, without addresses and passwords (*Playlist → Add → Cameras from Elenvar*, Elenvar 1.4 and newer)
 - **Duration and zoom** per item, when adding, editing or live with a slider
 - **Grafana collections:** all dashboards with a tag, read through Grafana's guest access on every cycle, so new
   dashboards show up by themselves

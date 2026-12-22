@@ -136,6 +136,11 @@ EN = {
     'Neplatný port': 'Invalid port',
     'Kamera nenabízí žádný stream': 'The camera offers no stream',
     'Hledání kamer v síti tu nejde (multicast): {e}': 'Cameras cannot be searched for in this network (multicast): {e}',
+    'Elenvar není připojený': 'Elenvar is not connected',
+    'Tohle není připojovací kód z Elenvaru': 'This is not a connection code of Elenvar',
+    'Elenvar přístup odmítl, obrazovka byla nejspíš zrušena': 'Elenvar refused the access, the display was probably deleted',
+    'Elenvar je starší než 1.4 a obrazovky ještě neumí': 'This Elenvar is older than 1.4 and has no displays yet',
+    'Elenvar na této adrese neodpovídá': 'Elenvar does not answer at this address',
     # the audit log of notifications
     'Token vytvořen': 'Token created', 'Token upraven': 'Token changed', 'Token povolen': 'Token allowed', 'Token zakázán': 'Token blocked',
     'Token smazán': 'Token deleted', 'Testovací oznámení': 'Test notification', 'Oznámení přeskočeno': 'Notification skipped',
