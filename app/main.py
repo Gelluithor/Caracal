@@ -1516,7 +1516,7 @@ _NTF_WARNING={'warning','warn','average','degraded','major','4'}
 _NTF_SUCCESS={'success','ok','resolved','up','good','recovered'}
 _NTF_POSITIONS=('top-right','top-left','top','bottom-right','bottom-left','bottom','center')
 _NTF_DEFAULTS={'enabled':'1','position':'top-right','duration':'8','max_queue':'20','scale':'100','sound':'off','volume':'70','sound_device':'','history_max':'500','history_days':'7','style':'','cast':'critical',
- 'speech':'off','speech_lang':'en','speech_voice':'basic','quiet_from':'','quiet_to':'','quiet_tz':''}
+ 'speech':'off','speech_lang':'en','speech_voice':'natural','quiet_from':'','quiet_to':'','quiet_tz':''}
 _NTF_CAST=('none','critical','all')   # which notifications come on the screen during a cast
 # The look of notifications on the screen, drawn by the overlay with Tk: colours, an icon per level, the shape (a stripe,
 # a solid colour or a border), the font, the width (100 = a banner across the screen), opacity, what is shown and the
@@ -1818,16 +1818,17 @@ def notify_overlay(req:Request):
   'image':(_img_meta().get('sha256') or '')[:16],'screenshot':_shot_pending(),'cast':casting}
 
 @app.get('/api/notify/speech/{notification_id}/overlay')
-def notify_speech_overlay(notification_id:int,req:Request):
- # the notification read aloud, as WAV; the overlay asks for it when it shows the notification
+def notify_speech_overlay(notification_id:int,req:Request,part:int=0):
+ # the notification read aloud, as WAV; the overlay asks for its parts one after another when it shows the notification
  _local_only(req);r=rows('SELECT title,message FROM notifications WHERE id=?',(notification_id,))
  text=speech.sentence(r[0]['title'],r[0]['message']) if r else ''
  if not text:raise HTTPException(404)
- s=_ntf_settings();path=speech.wav(DATA,text,s['speech_lang'],s['speech_voice'])
+ s=_ntf_settings();path=speech.wav(DATA,text,s['speech_lang'],s['speech_voice'],max(0,part))
+ if not path and part>0:raise HTTPException(404)
  if not path:raise HTTPException(503,'Speech is not available')
  return FileResponse(path,media_type='audio/wav')
 def _voice(lang,remove=False):
- if lang not in speech.VOICES:raise HTTPException(400,'Neznámý jazyk')
+ if lang not in speech.VOICES and (remove or lang!='hd'):raise HTTPException(400,'Neznámý jazyk')
  (speech.remove if remove else speech.download)(DATA,lang);return speech.status(DATA)
 @app.get('/api/notify/speech')
 def notify_speech(u=Depends(auth)):return speech.status(DATA)
@@ -1881,6 +1882,7 @@ def _ntf_save_settings(d,req,actor):
  c.commit();c.close()
  changes=', '.join('vzhled oznámení' if k=='style' else f'{k}: {before[k]} → {s[k]}' for k in _NTF_DEFAULTS if before[k]!=s[k])
  if changes:_ntf_audit(req,actor,'Nastavení změněno',changes)
+ if s['speech']!='off' and s['speech_voice']=='natural':speech.prepare(DATA,s['speech_lang'])
  return s
 @app.get('/api/notify/tokens')
 def notify_tokens(u=Depends(auth)):return rows('SELECT id,name,prefix,rate_per_min,enabled,created,last_used FROM notify_tokens ORDER BY name COLLATE NOCASE,id')

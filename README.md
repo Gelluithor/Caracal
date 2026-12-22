@@ -94,8 +94,9 @@ on the system with the classic installation). Logins of websites are stored encr
   shown one at a time from a queue, with your own look and sound per level
 - **Watchers** that ask an app's API for new items: Zammad, Jira, Redmine, Freshdesk, GitLab, GitHub, Zabbix (new
   problems of a host group) or any JSON API, with any method, body and headers (JSON-RPC, GraphQL)
-- **Read aloud:** the device reads notifications in English, Czech, Slovak, German or Polish, with a natural voice (Piper,
-  a download of 60 MB) or a basic one (eSpeak NG); the text never leaves the device. In **quiet hours** only critical
+- **Read aloud:** the device reads notifications in English, Czech, Slovak, German or Polish, recognized
+  by itself, with a natural voice (Supertonic 3, or Piper on slower boards; downloaded once) or a basic one (eSpeak NG);
+  the text never leaves the device. In **quiet hours** only critical
   notifications make a sound
 - Details and examples in [docs/NOTIFICATIONS.md](docs/NOTIFICATIONS.md)
 

@@ -1601,23 +1601,25 @@ Object.assign(ACT, {
 });
 
 const SPEECH = [['off', 'Žádná', 'None'], ['critical', 'Jen kritická', 'Only critical'], ['warning', 'Varování a kritická', 'Warnings and critical'], ['all', 'Všechna', 'All']];
-// the natural voice is a download of about 60 MB per language: offered only when it is chosen
+// the natural voice downloads by itself after saving: the better one, or a lighter one on a slow device
 function drawVoice() {
-  const el = $('#voiceState'), form = $('#ntfSettings');
-  if (!el || !form || !S.voices) return;
-  const v = S.voices.languages.find(l => l.lang === form.speech_lang.value);
-  if (form.speech.value === 'off' || form.speech_voice.value !== 'natural' || !v) { el.innerHTML = ''; return; }
-  const mb = n => Math.round((n || 0) / 1048576);
-  el.innerHTML = !S.voices.natural ? `<div class="note warn">${T('Přirozený hlas tahle instalace neumí, čte základní.', 'This installation cannot use the natural voice, the basic one reads.')}</div>`
-    : v.state === 'running' ? `<div class="note">${T('Stahuje se hlas', 'Downloading the voice')}… ${mb(v.done)} / ${mb(v.total)} MB</div>`
-      : v.installed ? `<div class="note ok"><div>${icon('check')} ${T('Přirozený hlas je připravený.', 'The natural voice is ready.')} <button type="button" class="link" data-do="voiceRemove" data-lang-code="${v.lang}">${T('Smazat', 'Delete')}</button></div></div>`
-        : `<div class="note"><div>${v.state === 'error' ? `<b>${T('Stažení se nepovedlo', 'The download failed')}:</b> ${esc(v.error)}<br>` : ''}${T('Hlas pro tento jazyk zatím není stažený (asi 60 MB). Do té doby čte základní hlas.', 'The voice for this language is not downloaded yet (about 60 MB). Until then the basic one reads.')}
-          <button type="button" class="btn sm" data-do="voiceGet" data-lang-code="${v.lang}">${icon('upload')}${T('Stáhnout hlas', 'Download the voice')}</button></div></div>`;
-  if (v.state === 'running') { clearTimeout(S.voiceTimer); S.voiceTimer = setTimeout(async () => { if (!$('#voiceState')) return; S.voices = await api('/api/notify/speech').catch(() => S.voices); drawVoice(); }, 1200); }
+  const el = $('#voiceState'), form = $('#ntfSettings'), v = S.voices;
+  if (!el || !form || !v) return;
+  if (form.speech.value === 'off' || form.speech_voice.value !== 'natural') { el.innerHTML = ''; return; }
+  const mb = n => Math.round((n || 0) / 1048576), hd = v.hd || {}, slow = hd.speed > 1;
+  const one = v.languages.find(l => l.lang === form.speech_lang.value) || {}, job = [hd, ...v.languages].find(x => x.state === 'running');
+  const failed = !hd.installed && (hd.state === 'error' ? ['hd', hd] : one.state === 'error' ? [one.lang, one] : null);
+  el.innerHTML = !v.natural ? `<div class="note warn">${T('Přirozený hlas tahle instalace neumí, čte základní.', 'This installation cannot use the natural voice, the basic one reads.')}</div>`
+    : job ? `<div class="note">${job.total && job.done >= job.total ? T('Zkouší se rychlost zařízení', 'Trying how fast the device is') + '…' : `${T('Stahuje se hlas', 'Downloading the voice')}… ${mb(job.done)} / ${mb(job.total)} MB`}</div>`
+      : hd.installed ? `<div class="note ok"><div>${icon('check')} ${T('Přirozený hlas je připravený.', 'The natural voice is ready.')}</div></div>`
+        : failed ? `<div class="note warn"><div><b>${T('Stažení hlasu se nepovedlo', 'The voice could not be downloaded')}:</b> ${esc(failed[1].error)} <button type="button" class="btn sm" data-do="voiceGet" data-lang-code="${failed[0]}">${T('Zkusit znovu', 'Try again')}</button></div></div>`
+          : one.installed ? `<div class="note ok"><div>${icon('check')} ${slow ? T('Přirozený hlas je připravený. Zařízení je na ten nejlepší pomalé, čte úspornější.', 'The natural voice is ready. The device is too slow for the best one, a lighter one reads.') : T('Přirozený hlas je připravený.', 'The natural voice is ready.')}</div></div>`
+            : `<div class="note">${T('Hlas (až 145 MB) se stáhne sám po uložení. Do té doby čte základní.', 'The voice (up to 145 MB) downloads by itself after saving. Until then the basic one reads.')}</div>`;
+  if (job) { clearTimeout(S.voiceTimer); S.voiceTimer = setTimeout(refreshVoice, 1200); }
 }
+async function refreshVoice() { if (!$('#voiceState')) return; S.voices = await api('/api/notify/speech').catch(() => S.voices); drawVoice(); }
 Object.assign(ACT, {
   async voiceGet(b) { S.voices = await api('/api/notify/speech/voices/' + b.dataset.langCode, { method: 'POST' }); drawVoice(); },
-  async voiceRemove(b) { S.voices = await api('/api/notify/speech/voices/' + b.dataset.langCode, { method: 'DELETE' }); drawVoice(); },
 });
 async function settingsTab(body) {
   const [s, sounds, voices] = await Promise.all([api('/api/notify/settings'), api('/api/notify/sounds').catch(() => ({})), api('/api/notify/speech').catch(() => null)]);
@@ -1636,10 +1638,10 @@ async function settingsTab(body) {
       <p class="hint">${T('Kritická oznámení zůstávají nejméně 15 s. Zvuk hraje zařízení přes HDMI nebo zvukový výstup, pro každou úroveň jinou znělkou; hlasitost 0 % obrazovku ztlumí. Plná fronta zahodí nejstarší méně důležité oznámení, oznámení se stejným klíčem (key) se nahrazují.', 'Critical notifications stay at least 15 s. The device plays the sound through HDMI or its audio output, with a different chime per level; volume 0 % mutes the screen. A full queue drops the oldest less important notification; notifications with the same key replace each other.')}</p>
       <fieldset class="zone-box"><legend>${T('Předčítání nahlas', 'Read aloud')}</legend>
         <div class="row3"><label>${T('Která oznámení číst', 'Which notifications to read')}<select name="speech">${opts(SPEECH, s.speech)}</select></label>
-          <label>${T('Jazyk', 'Language')}<select name="speech_lang">${((voices || {}).languages || []).map(l => `<option value="${l.lang}" ${l.lang === s.speech_lang ? 'selected' : ''}>${esc(l.name)}</option>`).join('')}</select></label>
-          <label>${T('Hlas', 'Voice')}<select name="speech_voice">${opts([['basic', 'Základní (robotický)', 'Basic (robotic)'], ['natural', 'Přirozený', 'Natural']], s.speech_voice)}</select></label></div>
+          <label>${T('Výchozí jazyk', 'Default language')}<select name="speech_lang">${((voices || {}).languages || []).map(l => `<option value="${l.lang}" ${l.lang === s.speech_lang ? 'selected' : ''}>${esc(l.name)}</option>`).join('')}</select></label>
+          <label>${T('Hlas', 'Voice')}<select name="speech_voice">${opts([['natural', 'Přirozený', 'Natural'], ['basic', 'Základní (robotický)', 'Basic (robotic)']], s.speech_voice)}</select></label></div>
         <div id="voiceState"></div>
-        <small class="hint">${T('Zařízení přečte po znělce nadpis a text oznámení. Hlas vzniká přímo v zařízení, nic se neposílá na internet.', 'After the chime the device reads the title and the text. The voice is made on the device, nothing is sent to the internet.')}</small></fieldset>
+        <small class="hint">${T('Zařízení přečte po znělce nadpis a text oznámení. Češtinu, slovenštinu, angličtinu, němčinu a polštinu pozná samo; výchozí jazyk použije, když to z textu nejde. Hlas vzniká přímo v zařízení, text se nikam neposílá.', 'After the chime the device reads the title and the text. It recognizes English, Czech, Slovak, German and Polish by itself; the default language is for texts that do not tell. The voice is made on the device, the text is not sent anywhere.')}</small></fieldset>
       <fieldset class="zone-box"><legend>${T('Tichý režim', 'Quiet hours')}</legend>
         <label class="check"><input type="checkbox" class="switch" name="quiet" ${s.quiet_from ? 'checked' : ''}>${T('V noci hrát a číst jen kritická oznámení', 'At night only critical notifications make a sound')}</label>
         <div class="row2" id="quietTimes"><label>${T('Od', 'From')}<input type="time" name="quiet_from" value="${esc(s.quiet_from || '22:00')}"></label><label>${T('Do', 'To')}<input type="time" name="quiet_to" value="${esc(s.quiet_to || '06:00')}"></label></div></fieldset>
@@ -1660,6 +1662,7 @@ async function settingsTab(body) {
       for (const k of ['duration', 'scale', 'volume', 'max_queue', 'history_max', 'history_days']) body[k] = Number(f.get(k));
       await api('/api/notify/settings', { method: 'PUT', json: body });
       toast(T('Nastavení oznámení uloženo', 'Notification settings saved'));
+      refreshVoice();
     } catch (err) { fail(err); }
     finally { btn.classList.remove('busy'); }
   };
